@@ -65,7 +65,6 @@ def start_upload_cooldown():
 
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
-    "https://www.googleapis.com/auth/youtube.readonly",
 ]
 
 
@@ -329,11 +328,19 @@ def upload_to_youtube(story):
         media_body=MediaFileUpload(
             str(VIDEO),
             mimetype="video/mp4",
+            chunksize=8 * 1024 * 1024,
             resumable=True
         )
     )
 
-    response = request.execute()
+    response = None
+
+    while response is None:
+        status, response = request.next_chunk(num_retries=5)
+
+        if status:
+            progress = int(status.progress() * 100)
+            print(f"📤 YouTube Upload Progress: {progress}%")
 
     video_id = response["id"]
 
