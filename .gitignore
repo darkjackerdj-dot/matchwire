@@ -57,3 +57,4 @@ youtube_token.json.old
 # Local backups and sensitive credentials
 *.backup
 youtube_token.json*
+*.backup-*
