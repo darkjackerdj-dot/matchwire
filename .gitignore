@@ -10,6 +10,8 @@ youtube_client_secret.json
 # Generated videos/images
 *.mp4
 *.png
+!assets/
+!assets/matchwire_logo.png
 
 # Wrangler local files
 .wrangler/

@@ -35,6 +35,7 @@ TOTAL_DUR = SCENE_1_DUR + SCENE_2_DUR + SCENE_3_DUR - (2 * XFADE_DUR)
 
 OUTPUT = "matchwire_news_short.mp4"
 BGM_PATH = Path("music/matchwire_bgm.mp3")
+LOGO_PATH = Path(__file__).resolve().parent / "assets" / "matchwire_logo.png"
 
 FEEDS = [
     ("BBC Sport", "https://feeds.bbci.co.uk/sport/football/rss.xml"),
@@ -849,31 +850,50 @@ def create_hud_overlays(article: dict) -> tuple[Path, Path, Path]:
     d3.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
 
     center_x = 520  # Visually centered while staying clear of right-side Shorts buttons
-    emblem = _draw_emblem(190, accent)
-    hud3.alpha_composite(emblem, (center_x - 95, 390))
 
-    brand_big = load_font("black", 76)
-    bw = d3.textbbox((0, 0), "MATCHWIRE", font=brand_big)
-    d3.text((center_x - (bw[2] - bw[0]) // 2, 625), "MATCHWIRE", font=brand_big, fill=(248, 250, 252, 255))
+    if LOGO_PATH.exists():
+        logo_size = 520
+        logo_img = Image.open(LOGO_PATH).convert("RGBA").resize(
+            (logo_size, logo_size), Image.Resampling.LANCZOS
+        )
+        # Soft atmospheric glow behind the official Matchwire circular badge
+        badge_glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        ImageDraw.Draw(badge_glow).ellipse(
+            (center_x - 275, 255, center_x + 275, 805),
+            fill=(*accent, 75),
+        )
+        badge_glow = badge_glow.filter(ImageFilter.GaussianBlur(55))
+        hud3 = Image.alpha_composite(hud3, badge_glow)
+        hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 270))
+        d3 = ImageDraw.Draw(hud3)
+        card_top = 860
+    else:
+        emblem = _draw_emblem(190, accent)
+        hud3.alpha_composite(emblem, (center_x - 95, 390))
 
-    sub_font = load_font("bold", 28)
-    sub_text = "MAIN FOOTBALL NEWS  •  ZERO NOISE"
-    sw = d3.textbbox((0, 0), sub_text, font=sub_font)
-    d3.text((center_x - (sw[2] - sw[0]) // 2, 730), sub_text, font=sub_font, fill=(*accent, 255))
+        brand_big = load_font("black", 76)
+        bw = d3.textbbox((0, 0), "MATCHWIRE", font=brand_big)
+        d3.text((center_x - (bw[2] - bw[0]) // 2, 625), "MATCHWIRE", font=brand_big, fill=(248, 250, 252, 255))
+
+        sub_font = load_font("bold", 28)
+        sub_text = "MAIN FOOTBALL NEWS  •  ZERO NOISE"
+        sw = d3.textbbox((0, 0), sub_text, font=sub_font)
+        d3.text((center_x - (sw[2] - sw[0]) // 2, 730), sub_text, font=sub_font, fill=(*accent, 255))
+        card_top = 840
 
     # Clean glass CTA panel
-    d3.rounded_rectangle((100, 840, 940, 1290), radius=30, fill=(12, 20, 32, 224), outline=(*accent, 145), width=3)
+    d3.rounded_rectangle((100, card_top, 940, card_top + 450), radius=30, fill=(12, 20, 32, 224), outline=(*accent, 145), width=3)
 
     cta_h = load_font("bold", 40)
     cta_b = load_font("medium", 30)
-    for txt, y_pos, fnt, col in (
-        ("Follow @matchwirenews", 900, cta_h, (248, 250, 252, 255)),
-        (f"Source: {source}", 995, cta_b, (205, 216, 226, 255)),
-        ("Full article link in description", 1065, cta_b, (205, 216, 226, 255)),
-        ("Subscribe for daily football updates", 1165, load_font("bold", 30), (*accent, 255)),
+    for txt, y_off, fnt, col in (
+        ("Follow @matchwirenews", 60, cta_h, (248, 250, 252, 255)),
+        (f"Source: {source}", 155, cta_b, (205, 216, 226, 255)),
+        ("Full article link in description", 225, cta_b, (205, 216, 226, 255)),
+        ("Subscribe for daily football updates", 325, load_font("bold", 30), (*accent, 255)),
     ):
         bb = d3.textbbox((0, 0), txt, font=fnt)
-        d3.text((center_x - (bb[2] - bb[0]) // 2, y_pos), txt, font=fnt, fill=col)
+        d3.text((center_x - (bb[2] - bb[0]) // 2, card_top + y_off), txt, font=fnt, fill=col)
 
     hud3_path = Path("matchwire_hud_3.png")
     hud3.save(hud3_path)
