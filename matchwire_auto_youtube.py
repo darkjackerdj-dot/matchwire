@@ -1,31 +1,80 @@
+import fcntl
 import json
-import re
-import time
+import socket
 import subprocess
-import urllib.request
+import sys
+import time
 import urllib.error
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
-from googleapiclient.errors import HttpError
+import httplib2
+from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
+from google_auth_httplib2 import AuthorizedHttp
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
 
+from news_filter import (
+    classify_story,
+    evaluate_main_football_news,
+    extract_story_entities,
+    extract_story_tokens,
+    is_similar_event,
+    load_seen_events,
+    normalize_title,
+    parse_published_dt,
+    save_seen_events,
+)
 
-VIDEO = Path("matchwire_news_short.mp4")
-SEEN_FILE = Path("youtube_seen.json")
-TITLE_SEEN_FILE = Path("youtube_seen_titles.json")
-METADATA_FILE = Path("matchwire_latest.json")
+BASE_DIR = Path(__file__).resolve().parent
+VENV_PYTHON = str(BASE_DIR / "venv" / "bin" / "python")
+
+VIDEO = BASE_DIR / "matchwire_news_short.mp4"
+SEEN_FILE = BASE_DIR / "youtube_seen.json"
+TITLE_SEEN_FILE = BASE_DIR / "youtube_seen_titles.json"
+EVENTS_SEEN_FILE = BASE_DIR / "youtube_seen_events.json"
+METADATA_FILE = BASE_DIR / "matchwire_latest.json"
 
 QUEUE_URL = "https://matchwire.darkjackerdj.workers.dev/youtube-queue"
-QUEUE_TOKEN_FILE = Path(".youtube_queue_token")
-QUEUE_STORY_FILE = Path("matchwire_queue_story.json")
+QUEUE_TOKEN_FILE = BASE_DIR / ".youtube_queue_token"
+QUEUE_STORY_FILE = BASE_DIR / "matchwire_queue_story.json"
+TOKEN_FILE = BASE_DIR / "youtube_token.json"
+LOCK_FILE = BASE_DIR / ".matchwire_youtube.lock"
 
-COOLDOWN_FILE = Path(".youtube_upload_cooldown.json")
+COOLDOWN_FILE = BASE_DIR / ".youtube_upload_cooldown.json"
 COOLDOWN_SECONDS = 24 * 60 * 60
+POLL_INTERVAL_SECONDS = 60
+
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+]
 
 
-def check_upload_cooldown():
+def log(message: str = "") -> None:
+    if not message:
+        print("", flush=True)
+        return
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{stamp}] {message}", flush=True)
+
+
+def acquire_single_instance_lock():
+    """Ensure only one instance of matchwire_auto_youtube.py runs at a time."""
+    lock_fh = LOCK_FILE.open("w")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fh.write(f"{datetime.now().isoformat()}\n")
+        lock_fh.flush()
+        return lock_fh
+    except BlockingIOError:
+        lock_fh.close()
+        return None
+
+
+def check_upload_cooldown() -> bool:
     if not COOLDOWN_FILE.exists():
         return False
 
@@ -33,93 +82,58 @@ def check_upload_cooldown():
         data = json.loads(COOLDOWN_FILE.read_text())
         retry_at = float(data["retry_at"])
     except Exception:
-        print("WARNING: Invalid cooldown marker; preserving it.")
-        print("Please inspect", COOLDOWN_FILE)
+        log(f"WARNING: Invalid cooldown marker ({COOLDOWN_FILE}); preserving it.")
         return True
 
     remaining = retry_at - time.time()
-
     if remaining > 0:
         hours = int(remaining // 3600)
         minutes = int((remaining % 3600) // 60)
-        print("YouTube upload cooldown is active.")
-        print(f"Retry in approximately {hours}h {minutes}m.")
-        print("Queue remains unchanged; skipping video rendering.")
+        log(f"⏸️ Cooldown active ({hours}h {minutes}m remaining). Skipping.")
         return True
 
-    COOLDOWN_FILE.unlink()
-    print("Upload cooldown expired; attempting upload again.")
+    COOLDOWN_FILE.unlink(missing_ok=True)
+    log("✅ Cooldown expired; resuming queue monitoring.")
     return False
 
 
-def start_upload_cooldown():
+def start_upload_cooldown() -> None:
     data = {
         "retry_at": time.time() + COOLDOWN_SECONDS,
         "reason": "YouTube upload limit error",
     }
-    temp = COOLDOWN_FILE.with_suffix(".tmp")
-    temp.write_text(json.dumps(data, indent=2))
-    temp.replace(COOLDOWN_FILE)
-    print("Cooldown saved for 24 hours.")
-    print("The queued story has not been acknowledged.")
-
-SCOPES = [
-    "https://www.googleapis.com/auth/youtube.upload",
-]
+    tmp = COOLDOWN_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(COOLDOWN_FILE)
+    log("⏸️ Cooldown saved for 24 hours; queued story preserved.")
 
 
-def load_seen():
-    if not SEEN_FILE.exists():
+def _load_json_list(path: Path, strict: bool = False) -> list:
+    if not path.exists():
         return []
-
     try:
-        return json.loads(SEEN_FILE.read_text())
-    except Exception:
-        return []
-
-
-def save_seen(seen):
-    SEEN_FILE.write_text(
-        json.dumps(seen, indent=2)
-    )
-
-
-def normalize_story_title(title):
-    title = title.lower()
-    title = re.sub(r"[^a-z0-9]+", " ", title)
-    return " ".join(title.split())
-
-
-def load_seen_titles():
-    if not TITLE_SEEN_FILE.exists():
-        return []
-
-    try:
-        data = json.loads(TITLE_SEEN_FILE.read_text())
+        data = json.loads(path.read_text())
         return data if isinstance(data, list) else []
     except Exception:
-        print("WARNING: Could not read title history; stopping safely.")
-        raise
+        if strict:
+            raise
+        return []
 
 
-def save_seen_titles(titles):
-    temp = TITLE_SEEN_FILE.with_suffix(".tmp")
-    temp.write_text(json.dumps(titles, indent=2))
-    temp.replace(TITLE_SEEN_FILE)
+def _save_json_list(path: Path, items: list) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, indent=2))
+    tmp.replace(path)
 
 
-def get_queue_token():
+def get_queue_token() -> str:
     if not QUEUE_TOKEN_FILE.exists():
-        raise FileNotFoundError(
-            f"Queue token file not found: {QUEUE_TOKEN_FILE}"
-        )
-
+        raise FileNotFoundError(f"Queue token file not found: {QUEUE_TOKEN_FILE}")
     return QUEUE_TOKEN_FILE.read_text().strip()
 
 
-def fetch_youtube_queue():
+def fetch_youtube_queue() -> list[dict]:
     token = get_queue_token()
-
     request = urllib.request.Request(
         QUEUE_URL,
         headers={
@@ -129,34 +143,19 @@ def fetch_youtube_queue():
         },
         method="GET",
     )
-
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
-            data = json.loads(
-                response.read().decode("utf-8")
-            )
-
+            data = json.loads(response.read().decode("utf-8"))
         if not data.get("ok"):
-            raise RuntimeError(
-                f"Queue API error: {data}"
-            )
-
+            raise RuntimeError(f"Queue API error: {data}")
         return data.get("queue", [])
-
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(
-            f"Queue HTTP error: {e.code} {e.reason}"
-        )
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Queue HTTP error: {exc.code} {exc.reason}") from exc
 
 
-def acknowledge_queue_story(key):
+def acknowledge_queue_story(key: str) -> None:
     token = get_queue_token()
-
-    payload = json.dumps({
-        "action": "ack",
-        "key": key,
-    }).encode("utf-8")
-
+    payload = json.dumps({"action": "ack", "key": key}).encode("utf-8")
     request = urllib.request.Request(
         QUEUE_URL,
         data=payload,
@@ -168,343 +167,333 @@ def acknowledge_queue_story(key):
         },
         method="POST",
     )
-
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
-            data = json.loads(
-                response.read().decode("utf-8")
-            )
-
+            data = json.loads(response.read().decode("utf-8"))
         if not data.get("ok"):
-            raise RuntimeError(
-                f"Queue ACK failed: {data}"
-            )
-
-        print(
-            f"✅ Queue ACK successful. Remaining: "
-            f"{data.get('remaining', '?')}"
-        )
-
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(
-            f"Queue ACK HTTP error: {e.code} {e.reason}"
-        )
+            raise RuntimeError(f"Queue ACK failed: {data}")
+        log(f"✅ Queue ACK successful. Remaining: {data.get('remaining', '?')}")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Queue ACK HTTP error: {exc.code} {exc.reason}") from exc
 
 
-def save_queue_story(story):
-    QUEUE_STORY_FILE.write_text(
-        json.dumps(story, indent=2)
-    )
-
-
-def create_news_short(queue_story=None):
-    print("🎬 Creating Matchwire Short...")
-
-    command = [
-        "/home/dj/football-bot/venv/bin/python",
-        "youtube_news_short.py",
-    ]
-
-    if queue_story is not None:
-        save_queue_story(queue_story)
-
-        command.extend([
-            "--story-file",
-            str(QUEUE_STORY_FILE),
-        ])
-    else:
-        command.append("--skip-seen")
-
+def create_news_short(queue_story: dict) -> None:
+    log("🎬 Creating Matchwire Broadcast Short...")
+    QUEUE_STORY_FILE.write_text(json.dumps(queue_story, indent=2))
     subprocess.run(
-        command,
-        check=True
+        [VENV_PYTHON, str(BASE_DIR / "youtube_news_short.py"), "--story-file", str(QUEUE_STORY_FILE)],
+        cwd=str(BASE_DIR),
+        check=True,
     )
-
-    print("✅ Short created!")
-
-
-def get_latest_story():
-    if not METADATA_FILE.exists():
-        return None
-
-    try:
-        data = json.loads(
-            METADATA_FILE.read_text()
-        )
-    except Exception:
-        return None
-
-    required = ["title", "source", "link"]
-
-    for field in required:
-        if field not in data:
-            return None
-
-    return data
+    log("✅ Short created!")
 
 
-def fetch_latest_story():
-    """
-    Fetch the best suitable football story that has not been uploaded yet.
-    """
-    print("🔎 Checking latest football news...")
+def _load_youtube_credentials() -> Credentials:
+    creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+    if creds.expired and creds.refresh_token:
+        log("🔄 Refreshing YouTube OAuth token...")
+        creds.refresh(Request())
+        TOKEN_FILE.write_text(creds.to_json())
+    return creds
 
-    subprocess.run(
-        ["/home/dj/football-bot/venv/bin/python", "youtube_news_short.py", "--metadata-only", "--skip-seen"],
-        check=True
-    )
 
-    return get_latest_story()
-
-def upload_to_youtube(story):
-
-    if not VIDEO.exists():
-        raise FileNotFoundError(
-            f"Video not found: {VIDEO}"
-        )
-
-    credentials = Credentials.from_authorized_user_file(
-        "youtube_token.json",
-        SCOPES
-    )
-
-    youtube = build(
-        "youtube",
-        "v3",
-        credentials=credentials
-    )
-
+def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str]]:
     title = story["title"].strip()
     source = story["source"].strip()
     link = story["link"].strip()
 
-    # ---------------------------------------------
-    # YouTube SEO metadata
-    # ---------------------------------------------
+    latest_meta = {}
+    if METADATA_FILE.exists():
+        try:
+            latest_meta = json.loads(METADATA_FILE.read_text())
+        except Exception:
+            latest_meta = {}
 
-    youtube_title = (
-        f"{title} | Football News"
-    )
+    bullets = latest_meta.get("bullets") or []
+    summary = (latest_meta.get("summary") or "").strip()
+    cls = classify_story(title, summary)
+    badge = latest_meta.get("badge") or cls["badge"]
+    hashtags = latest_meta.get("hashtags") or cls["hashtags"]
+    tags = latest_meta.get("tags") or cls["tags"]
+
+    # Smart YouTube Shorts title <= 100 chars on word boundary
+    suffix = " | Football News #Shorts"
+    if len(title) + len(suffix) <= 100:
+        youtube_title = f"{title}{suffix}"
+    elif len(title) + len(" #Shorts") <= 100:
+        youtube_title = f"{title} #Shorts"
+    elif len(title) <= 100:
+        youtube_title = title
+    else:
+        youtube_title = title[:97].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+
+    highlights_block = ""
+    if bullets:
+        highlights_block = "📌 Key Updates:\n" + "\n".join(f"• {b}" for b in bullets) + "\n\n"
+    elif summary:
+        highlights_block = f"{summary}\n\n"
 
     description = (
-        "⚽ MATCHWIRE — FOOTBALL NEWS\n\n"
+        f"⚽ MATCHWIRE — {badge}\n\n"
         f"📰 {title}\n\n"
+        f"{highlights_block}"
         f"🌐 Source: {source}\n"
-        f"🔗 Original story: {link}\n\n"
-        "📲 Follow Matchwire for football news and updates:\n"
+        f"🔗 Full story: {link}\n\n"
+        "📲 Follow Matchwire for main football news:\n"
         "@matchwirenews\n\n"
-        "Fast, reliable and source-linked football updates.\n\n"
-        "#Football #FootballNews #Soccer #FootballUpdates #Matchwire #Shorts"
+        f"{' '.join(hashtags)}"
     )
 
-    print("🚀 Uploading to YouTube...")
-    print(f"📰 {title}")
-
-    request = youtube.videos().insert(
-        part="snippet,status",
-        body={
-            "snippet": {
-                "title": youtube_title[:100],
-                "description": description,
-                "tags": [
-                    "football",
-                    "football news",
-                    "football updates",
-                    "soccer",
-                    "soccer news",
-                    "latest football news",
-                    "football shorts",
-                    "soccer shorts",
-                    "Matchwire",
-                    "Matchwire football"
-                ],
-                "categoryId": "17"
-            },
-            "status": {
-                "privacyStatus": "public",
-                "selfDeclaredMadeForKids": False
-            }
-        },
-        media_body=MediaFileUpload(
-            str(VIDEO),
-            mimetype="video/mp4",
-            chunksize=8 * 1024 * 1024,
-            resumable=True
-        )
-    )
-
-    response = None
-
-    while response is None:
-        status, response = request.next_chunk(num_retries=5)
-
-        if status:
-            progress = int(status.progress() * 100)
-            print(f"📤 YouTube Upload Progress: {progress}%")
-
-    video_id = response["id"]
-
-    print()
-    print("=================================")
-    print("✅ YOUTUBE UPLOAD SUCCESS")
-    print("=================================")
-    print()
-    print("🆔 Video ID:", video_id)
-    print("🌍 Status: PUBLIC")
-    print(
-        "🔗 https://www.youtube.com/watch?v="
-        + video_id
-    )
-    print()
-
-    return video_id
+    return youtube_title, description, tags
 
 
-def main():
+def upload_to_youtube(story: dict) -> str:
+    if not VIDEO.exists():
+        raise FileNotFoundError(f"Video not found: {VIDEO}")
 
-    if check_upload_cooldown():
-        print("Cooldown active; exiting. Systemd timer will retry.")
-        return
+    creds = _load_youtube_credentials()
+    http = AuthorizedHttp(creds, http=httplib2.Http(timeout=120))
+    youtube = build("youtube", "v3", http=http, cache_discovery=False)
 
-    print()
-    print("=================================")
-    print("MATCHWIRE AUTO YOUTUBE")
-    print("=================================")
-    print()
+    youtube_title, description, tags = _build_youtube_metadata(story)
 
-    # Keep processing queued stories until:
-    # - the queue is empty, or
-    # - an upload/error stops the process.
-    while True:
+    log(f"🚀 Uploading to YouTube: {youtube_title}")
 
+    max_attempts = 3
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
         try:
-            queue = fetch_youtube_queue()
-        except Exception as e:
-            print(f"⚠️ Could not read YouTube queue: {e}")
-            return
+            request = youtube.videos().insert(
+                part="snippet,status",
+                body={
+                    "snippet": {
+                        "title": youtube_title,
+                        "description": description,
+                        "tags": tags,
+                        "categoryId": "17",
+                    },
+                    "status": {
+                        "privacyStatus": "public",
+                        "selfDeclaredMadeForKids": False,
+                    },
+                },
+                media_body=MediaFileUpload(
+                    str(VIDEO),
+                    mimetype="video/mp4",
+                    chunksize=8 * 1024 * 1024,
+                    resumable=True,
+                ),
+            )
 
-        print(f"📦 YouTube queue: {len(queue)} stories")
+            response = None
+            while response is None:
+                status, response = request.next_chunk(num_retries=5)
+                if status:
+                    progress = int(status.progress() * 100)
+                    log(f"📤 Upload progress: {progress}%")
 
-        if not queue:
-            print("📭 Queue empty. Checking again in 60 seconds.")
-            time.sleep(60)
-            continue
+            video_id = response["id"]
+            log(f"✅ YOUTUBE UPLOAD SUCCESS | ID={video_id} | https://www.youtube.com/watch?v={video_id}")
+            return video_id
 
-        story = queue[0]
-
-        required = ["key", "title", "source", "link"]
-
-        if not all(field in story for field in required):
-            print("⚠️ Invalid queue story. Leaving queue unchanged.")
-            return
-
-        story_key = story["key"]
-
-        print()
-        print("🆕 Queue story selected!")
-        print("📰", story["title"])
-        print("🌐", story["source"])
-        print("🔗", story["link"])
-        print()
-
-        # Local duplicate safety
-        seen = load_seen()
-
-        if story_key in seen:
-            print("⏭️ Already uploaded locally.")
-            print("🧹 Removing stale queue item.")
-
-            try:
-                acknowledge_queue_story(story_key)
-            except Exception as e:
-                print(f"⚠️ Queue ACK failed: {e}")
-                return
-
-            continue
-
-        # Prevent duplicate headlines even when article URLs/keys differ.
-        normalized_title = normalize_story_title(story["title"])
-
-        try:
-            seen_titles = load_seen_titles()
-        except Exception:
-            print("Cannot verify title history; refusing upload.")
-            return
-
-        if normalized_title in seen_titles:
-            print("⏭️ Duplicate headline already uploaded; skipping.")
-            try:
-                acknowledge_queue_story(story_key)
-            except Exception as e:
-                print(f"⚠️ Duplicate queue ACK failed: {e}")
-                return
-            continue
-
-        # Render exact queued story
-        create_news_short(story)
-
-        # Upload
-        try:
-            upload_to_youtube(story)
-
-        except HttpError as e:
-            error_text = str(e)
-
-            print(f"ORIGINAL YOUTUBE API ERROR: {e}", flush=True)
+        except HttpError as exc:
+            err_text = str(exc)
             if (
-                "uploadLimitExceeded" in error_text
-                or "number of videos they may upload" in error_text
-                or "rateLimitExceeded" in error_text
-                or "Video Uploads per day" in error_text
-                or "Quota exceeded for quota metric" in error_text
+                "uploadLimitExceeded" in err_text
+                or "number of videos they may upload" in err_text
+                or "rateLimitExceeded" in err_text
+                or "Video Uploads per day" in err_text
+                or "Quota exceeded for quota metric" in err_text
             ):
-                print()
-                print("⚠️ YOUTUBE UPLOAD QUOTA/LIMIT REACHED")
-                start_upload_cooldown()
-                print("⏸️ Queue processing stopped.")
-                print("💾 Current story remains in queue.")
-                print("✅ Service will exit cleanly.")
-                print()
-                return
-
+                raise
+            last_err = exc
+            if exc.resp.status in (500, 502, 503, 504) and attempt < max_attempts:
+                wait = attempt * 10
+                log(f"⚠️ Transient YouTube HTTP {exc.resp.status}; retrying in {wait}s...")
+                time.sleep(wait)
+                continue
+            raise
+        except (TimeoutError, socket.timeout, httplib2.HttpLib2Error, OSError) as exc:
+            last_err = exc
+            if attempt < max_attempts:
+                wait = attempt * 10
+                log(f"⚠️ Upload network timeout ({exc}); retrying in {wait}s (attempt {attempt}/{max_attempts})...")
+                time.sleep(wait)
+                continue
             raise
 
-        except Exception as e:
-            print()
-            print(f"❌ YouTube upload failed: {e}")
-            print("💾 Current story remains in queue.")
-            print("✅ Service will exit cleanly.")
-            print()
+    raise RuntimeError(f"Upload failed after retries: {last_err}")
+
+
+def _select_next_story(queue: list[dict], seen: list, seen_titles: list, seen_events: list) -> dict | None:
+    """Filter stale/duplicate/non-main stories (ACKing rejected ones) and return top priority newest story."""
+    eligible: list[tuple[int, float, dict]] = []
+
+    for story in queue:
+        required = ("key", "title", "source", "link")
+        if not all(field in story for field in required):
+            log("⚠️ Skipping malformed queue item.")
+            continue
+
+        key = story["key"]
+        title = story["title"]
+        norm_title = normalize_title(title)
+
+        if key in seen:
+            log(f"⏭️ Already uploaded (key): {title}")
+            acknowledge_queue_story(key)
+            continue
+
+        if norm_title in seen_titles:
+            log(f"⏭️ Already uploaded (title): {title}")
+            acknowledge_queue_story(key)
+            continue
+
+        similar, matched_title = is_similar_event(title, seen_events)
+        if similar:
+            log(f"⏭️ Cross-source duplicate of '{matched_title}': {title}")
+            acknowledge_queue_story(key)
+            continue
+
+        ok, score, reason = evaluate_main_football_news(story)
+        if not ok:
+            log(f"🚫 Filtered out [{reason}]: {title}")
+            acknowledge_queue_story(key)
+            continue
+
+        pub_dt = parse_published_dt(story.get("published") or story.get("queued_at"))
+        pub_ts = pub_dt.timestamp() if pub_dt else 0.0
+        eligible.append((score, pub_ts, story))
+
+    if not eligible:
+        return None
+
+    # Prioritize latest breaking main news first (newest + highest main-news score)
+    eligible.sort(key=lambda item: (item[1], item[0]), reverse=True)
+    top_score, _, top_story = eligible[0]
+    log(f"🎯 Selected latest main story (score={top_score}): {top_story['title']}")
+    return top_story
+
+
+def main() -> None:
+    lock_fh = acquire_single_instance_lock()
+    if lock_fh is None:
+        # Another instance is already active; exit quietly so cron/timer stays silent.
+        return
+
+    try:
+        if check_upload_cooldown():
             return
 
-        # Mark local history only after successful upload
-        seen.append(story_key)
-        seen = seen[-500:]
-        save_seen(seen)
+        log("=================================")
+        log("MATCHWIRE AUTO YOUTUBE STARTED")
+        log("=================================")
 
-        # Record headline only after a successful YouTube upload.
-        seen_titles = load_seen_titles()
-        if normalized_title not in seen_titles:
-            seen_titles.append(normalized_title)
-            save_seen_titles(seen_titles)
+        idle_announced = False
 
-        print("💾 Story and headline marked as uploaded.")
+        while True:
+            if check_upload_cooldown():
+                return
 
-        # ACK Cloudflare only after successful upload
+            try:
+                queue = fetch_youtube_queue()
+            except Exception as exc:
+                log(f"⚠️ Could not read YouTube queue: {exc}")
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            if not queue:
+                if not idle_announced:
+                    log("📭 Queue empty. Waiting for fresh football news...")
+                    idle_announced = True
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            idle_announced = False
+            log(f"📦 YouTube queue fetched: {len(queue)} items")
+
+            seen = _load_json_list(SEEN_FILE)
+            try:
+                seen_titles = _load_json_list(TITLE_SEEN_FILE, strict=True)
+            except Exception:
+                log("❌ Cannot read title history safely; pausing.")
+                return
+            seen_events = load_seen_events(EVENTS_SEEN_FILE)
+
+            try:
+                story = _select_next_story(queue, seen, seen_titles, seen_events)
+            except Exception as exc:
+                log(f"⚠️ Queue filtering/ACK error: {exc}")
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            if story is None:
+                log("📭 No eligible main football news remaining; waiting for new stories...")
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            story_key = story["key"]
+            norm_title = normalize_title(story["title"])
+
+            try:
+                create_news_short(story)
+            except Exception as exc:
+                log(f"❌ Video generation failed: {exc}")
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            try:
+                upload_to_youtube(story)
+            except HttpError as exc:
+                err_text = str(exc)
+                log(f"YOUTUBE API ERROR: {exc}")
+                if (
+                    "uploadLimitExceeded" in err_text
+                    or "number of videos they may upload" in err_text
+                    or "rateLimitExceeded" in err_text
+                    or "Video Uploads per day" in err_text
+                    or "Quota exceeded for quota metric" in err_text
+                ):
+                    start_upload_cooldown()
+                    return
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
+            except Exception as exc:
+                log(f"❌ YouTube upload failed: {exc}")
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            # Persist duplicate protection only after successful upload
+            seen.append(story_key)
+            _save_json_list(SEEN_FILE, seen[-500:])
+
+            if norm_title not in seen_titles:
+                seen_titles.append(norm_title)
+                _save_json_list(TITLE_SEEN_FILE, seen_titles)
+
+            seen_events.append({
+                "key": story_key,
+                "title": story["title"],
+                "norm_title": norm_title,
+                "tokens": extract_story_tokens(story["title"]),
+                "entities": extract_story_entities(story["title"]),
+                "ts": time.time(),
+            })
+            save_seen_events(EVENTS_SEEN_FILE, seen_events)
+
+            try:
+                acknowledge_queue_story(story_key)
+            except Exception as exc:
+                log(f"⚠️ Upload succeeded but queue ACK failed: {exc}")
+                return
+
+            log("➡️ Ready for next fresh story.")
+    finally:
         try:
-            acknowledge_queue_story(story_key)
-        except Exception as e:
-            print(f"⚠️ Upload succeeded but queue ACK failed: {e}")
-            print("⏸️ Stopping to avoid duplicate processing.")
-            return
-
-        print("✅ Queue item acknowledged.")
-        print("✅ Duplicate protection enabled.")
-        print()
-
-        print("➡️ Upload complete. Checking the next queued story.")
-        print()
-        continue
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

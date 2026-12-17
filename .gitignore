@@ -50,6 +50,8 @@ youtube_seen_titles.json
 # YouTube runtime state
 .youtube_upload_cooldown.json
 .youtube_upload_cooldown.backup.json
+.matchwire_youtube.lock
+youtube_seen_events.json
 
 # Backup Google OAuth tokens
 youtube_token.json.old

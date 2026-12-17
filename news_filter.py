@@ -1,0 +1,557 @@
+import html
+import json
+import re
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+MAX_STORY_AGE_HOURS = 24
+MIN_MAIN_NEWS_SCORE = 6
+EVENT_DEDUP_WINDOW_HOURS = 48
+
+# Rumours, gossip, and speculative stories are skipped for YouTube Shorts
+# so upload quota is reserved for confirmed / main football news.
+RUMOUR_PHRASES = (
+    "rumour",
+    "rumor",
+    "gossip",
+    "transfer talk",
+    "paper talk",
+    "plays down",
+    "played down",
+    "could join",
+    "could leave",
+    "could move",
+    "could sign",
+    "may join",
+    "may leave",
+    "might join",
+    "might leave",
+    "linked with",
+    "linked to",
+    "interested in",
+    "interest in",
+    "eyeing",
+    "monitoring",
+    "plotting",
+    "considering bid",
+    "targeting",
+    "tipped to",
+    "urged to",
+    "told to",
+    "keen on",
+    "open to move",
+    "reports suggest",
+    "reports claim",
+)
+
+LOW_VALUE_PHRASES = (
+    "power ranking",
+    "power rankings",
+    "ranked",
+    "100 best",
+    "50 best",
+    "best female footballers",
+    "best footballers",
+    "grades for",
+    "player ratings",
+    "ratings:",
+    "team of the week",
+    "player of the week",
+    "prediction",
+    "predictions",
+    "predicted xi",
+    "predicted lineup",
+    "quiz",
+    "podcast",
+    "live blog",
+    "live updates",
+    "as it happened",
+    "minute-by-minute",
+    "how to watch",
+    "tv channel",
+    "live stream",
+    "kick-off time",
+    "kickoff time",
+    "odds",
+    "betting",
+    "best bets",
+    "fantasy",
+    "fpl",
+    "roundup",
+    "round-up",
+    "talking points",
+    "things we learned",
+    "winners and losers",
+    "mailbag",
+    "q&a",
+    "opinion",
+    "editorial",
+    "column:",
+    "letters",
+    "tactics board",
+    "explainer",
+    "explained",
+    "everything you need to know",
+    "all you need to know",
+    "five things",
+    "key questions",
+    "questions answered",
+    "what are the",
+    "how does it work",
+    "all the goals",
+)
+
+LOWER_TIER_PHRASES = (
+    "u17",
+    "u18",
+    "u19",
+    "u20",
+    "u21",
+    "u23",
+    "youth",
+    "academy",
+    "reserves",
+    "national league",
+    "league one",
+    "league two",
+    "scottish championship",
+    "championship roundup",
+    "wsl 2",
+)
+
+TOP_COMPETITIONS = (
+    "premier league",
+    "champions league",
+    "europa league",
+    "conference league",
+    "world cup",
+    "euros",
+    "euro 2024",
+    "euro 2028",
+    "copa america",
+    "afcon",
+    "nations league",
+    "la liga",
+    "serie a",
+    "bundesliga",
+    "ligue 1",
+    "fa cup",
+    "carabao cup",
+    "efl cup",
+    "copa del rey",
+    "club world cup",
+    "ballon d'or",
+    "fifa",
+    "uefa",
+)
+
+MAJOR_CLUBS = (
+    "arsenal",
+    "chelsea",
+    "liverpool",
+    "manchester united",
+    "man utd",
+    "man united",
+    "manchester city",
+    "man city",
+    "tottenham",
+    "spurs",
+    "newcastle",
+    "aston villa",
+    "west ham",
+    "everton",
+    "brighton",
+    "nottingham forest",
+    "real madrid",
+    "barcelona",
+    "barca",
+    "atletico madrid",
+    "bayern",
+    "borussia dortmund",
+    "dortmund",
+    "psg",
+    "paris saint-germain",
+    "juventus",
+    "inter milan",
+    "inter",
+    "ac milan",
+    "milan",
+    "napoli",
+    "roma",
+    "leverkusen",
+    "benfica",
+    "porto",
+    "ajax",
+    "inter miami",
+    "al-hilal",
+    "al-nassr",
+)
+
+MAJOR_FIGURES = (
+    "mbappe",
+    "haaland",
+    "salah",
+    "vinicius",
+    "bellingham",
+    "yamal",
+    "messi",
+    "ronaldo",
+    "palmer",
+    "saka",
+    "rodri",
+    "kane",
+    "wirtz",
+    "musiala",
+    "pedri",
+    "raphinha",
+    "lewandowski",
+    "slot",
+    "guardiola",
+    "arteta",
+    "amorim",
+    "flick",
+    "ancelotti",
+    "alonso",
+    "maresca",
+    "tuchel",
+    "klopp",
+    "mourinho",
+    "neymar",
+    "enzo",
+    "odegaard",
+    "rice",
+    "foden",
+    "son",
+)
+
+HARD_NEWS_SIGNALS = (
+    "official",
+    "confirmed",
+    "confirms",
+    "announces",
+    "announced",
+    "signs",
+    "signed",
+    "signing",
+    "joins",
+    "joined",
+    "leaves",
+    "left",
+    "sacked",
+    "dismissed",
+    "appointed",
+    "resigns",
+    "resigned",
+    "retires",
+    "retired",
+    "injury",
+    "injured",
+    "ruled out",
+    "surgery",
+    "suspended",
+    "suspension",
+    "banned",
+    "ban",
+    "red card",
+    "contract",
+    "extension",
+    "deal agreed",
+    "agrees",
+    "beats",
+    "beat",
+    "defeats",
+    "defeated",
+    "thrashes",
+    "stuns",
+    "shocks",
+    "wins",
+    "win",
+    "draw",
+    "draws",
+    "semi-final",
+    "semifinal",
+    "final",
+    "trophy",
+    "title",
+    "comeback",
+    "hat-trick",
+    "penalty",
+    "var",
+    "knockout",
+    "qualified",
+    "qualifies",
+    "eliminated",
+)
+
+SOURCE_BONUS = {
+    "BBC Sport": 2,
+    "Sky Sports Football": 2,
+    "ESPN": 1,
+    "The Guardian": 1,
+    "SoccerNews": 0,
+}
+
+STOP_WORDS = {
+    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for",
+    "of", "with", "by", "from", "as", "is", "are", "was", "were", "be",
+    "been", "has", "have", "had", "will", "would", "after", "over", "into",
+    "amid", "says", "say", "said", "over", "after", "against", "vs", "v",
+    "new", "latest", "football", "soccer", "news", "report", "update",
+}
+
+
+def clean_text(text: str) -> str:
+    text = html.unescape(text or "")
+    text = text.replace("\u00ad", "").replace("\u200b", "").replace("\ufeff", "")
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def normalize_title(title: str) -> str:
+    title = clean_text(title).lower()
+    title = re.sub(r"[^a-z0-9]+", " ", title)
+    return " ".join(title.split())
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    escaped = re.escape(phrase)
+    return bool(re.search(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", text))
+
+
+def parse_published_dt(value) -> datetime | None:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def story_age_hours(story: dict) -> float | None:
+    dt = parse_published_dt(story.get("published") or story.get("queued_at"))
+    if dt is None:
+        return None
+    return (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0
+
+
+def evaluate_main_football_news(
+    story: dict,
+    max_age_hours: float = MAX_STORY_AGE_HOURS,
+    min_score: int = MIN_MAIN_NEWS_SCORE,
+) -> tuple[bool, int, str]:
+    """Return (accepted, score, reason) for whether a story is main football news."""
+    title = clean_text(story.get("title", ""))
+    summary = clean_text(story.get("summary", ""))
+    source = clean_text(story.get("source", ""))
+
+    if not title:
+        return False, 0, "Empty title"
+
+    age = story_age_hours(story)
+    if age is not None and age > max_age_hours:
+        return False, 0, f"Stale story ({age:.1f}h old > {max_age_hours}h)"
+
+    text = f"{title} {summary}".lower()
+    title_lower = title.lower()
+
+    for phrase in RUMOUR_PHRASES:
+        if _contains_phrase(title_lower, phrase):
+            return False, 0, f"Rumour/speculation filtered ({phrase})"
+
+    for phrase in LOW_VALUE_PHRASES:
+        if _contains_phrase(title_lower, phrase):
+            return False, 0, f"Non-main/editorial content filtered ({phrase})"
+
+    for phrase in LOWER_TIER_PHRASES:
+        if _contains_phrase(title_lower, phrase):
+            return False, 0, f"Youth/lower-tier filtered ({phrase})"
+
+    score = 0
+    comp_hits = sum(1 for c in TOP_COMPETITIONS if _contains_phrase(text, c))
+    club_hits = sum(1 for c in MAJOR_CLUBS if _contains_phrase(text, c))
+    figure_hits = sum(1 for f in MAJOR_FIGURES if _contains_phrase(text, f))
+    signal_hits = sum(1 for s in HARD_NEWS_SIGNALS if _contains_phrase(text, s))
+
+    if comp_hits == 0 and club_hits == 0 and figure_hits == 0:
+        return False, 0, "No major football club, star, or competition detected"
+
+    score += min(comp_hits, 2) * 4
+    score += min(club_hits, 2) * 3
+    score += min(figure_hits, 2) * 2
+    score += min(signal_hits, 3) * 3
+    score += SOURCE_BONUS.get(source, 0)
+
+    if len(title) >= 40:
+        score += 1
+
+    if age is not None:
+        if age <= 2:
+            score += 3
+        elif age <= 6:
+            score += 1
+
+    if score < min_score:
+        return False, score, f"Below main-news score threshold ({score} < {min_score})"
+
+    return True, score, "Main football news"
+
+
+def classify_story(title: str, summary: str = "") -> dict:
+    """Determine broadcast badge label, accent palette, and dynamic hashtags."""
+    text = f"{title} {summary}".lower()
+
+    badge = "FOOTBALL NEWS"
+    accent = (0, 229, 184)      # Electric teal
+    accent_alt = (0, 168, 255)  # Sky blue
+
+    if any(_contains_phrase(text, w) for w in ("sacked", "dismissed", "resigns", "resigned", "appointed", "manager", "head coach")):
+        badge = "MANAGERIAL NEWS"
+        accent = (255, 166, 0)
+        accent_alt = (255, 94, 0)
+    elif any(_contains_phrase(text, w) for w in ("injury", "injured", "ruled out", "surgery", "suspended", "ban", "banned", "red card")):
+        badge = "INJURY & TEAM NEWS"
+        accent = (255, 71, 102)
+        accent_alt = (255, 138, 91)
+    elif any(_contains_phrase(text, w) for w in ("official", "confirmed", "signs", "signed", "signing", "joins", "joined", "contract", "deal agreed", "transfer")):
+        badge = "TRANSFER UPDATE"
+        accent = (255, 196, 0)
+        accent_alt = (0, 229, 184)
+    elif any(_contains_phrase(text, w) for w in ("beats", "beat", "defeats", "defeated", "win", "wins", "draw", "draws", "thrash", "stuns", "goal", "goals", "semi-final", "final")):
+        badge = "MATCH REPORT"
+        accent = (0, 229, 184)
+        accent_alt = (38, 208, 124)
+    elif _contains_phrase(text, "champions league"):
+        badge = "CHAMPIONS LEAGUE"
+        accent = (56, 189, 248)
+        accent_alt = (99, 102, 241)
+    elif _contains_phrase(text, "premier league"):
+        badge = "PREMIER LEAGUE"
+        accent = (0, 229, 184)
+        accent_alt = (168, 85, 247)
+    elif _contains_phrase(text, "world cup"):
+        badge = "WORLD CUP"
+        accent = (255, 196, 0)
+        accent_alt = (0, 229, 184)
+
+    hashtags = ["#Football", "#FootballNews", "#Shorts", "#Matchwire"]
+    tags = [
+        "football",
+        "football news",
+        "latest football news",
+        "soccer",
+        "soccer news",
+        "football shorts",
+        "Matchwire",
+    ]
+
+    entity_tags = []
+    for item in TOP_COMPETITIONS + MAJOR_CLUBS:
+        if _contains_phrase(text, item):
+            clean_tag = "".join(word.capitalize() for word in re.split(r"[^a-z0-9]+", item) if word)
+            if clean_tag and f"#{clean_tag}" not in hashtags:
+                hashtags.append(f"#{clean_tag}")
+                entity_tags.append(item.title())
+            if len(hashtags) >= 8:
+                break
+
+    tags.extend(entity_tags)
+    return {
+        "badge": badge,
+        "accent": accent,
+        "accent_alt": accent_alt,
+        "hashtags": hashtags[:8],
+        "tags": list(dict.fromkeys(tags))[:15],
+    }
+
+
+DEDUP_ENTITIES = MAJOR_CLUBS + MAJOR_FIGURES + (
+    "leeds", "wolves", "fulham", "bournemouth", "brentford", "crystal palace",
+    "sunderland", "ipswich", "burnley", "southampton", "leicester", "monaco",
+    "lyon", "marseille", "lille", "sevilla", "valencia", "villarreal", "real sociedad",
+    "athletic bilbao", "atalanta", "lazio", "fiorentina", "sporting", "celtic", "rangers",
+)
+
+
+def extract_story_entities(title: str) -> list[str]:
+    lower = clean_text(title).lower()
+    return [ent for ent in DEDUP_ENTITIES if _contains_phrase(lower, ent)]
+
+
+def extract_story_tokens(title: str) -> list[str]:
+    norm = normalize_title(title)
+    tokens = [t for t in norm.split() if len(t) > 2 and t not in STOP_WORDS]
+    return list(dict.fromkeys(tokens))
+
+
+def is_similar_event(title: str, events: list[dict], now_ts: float | None = None) -> tuple[bool, str | None]:
+    """Check if title describes the same football event uploaded recently from another source."""
+    import time as _time
+
+    if now_ts is None:
+        now_ts = _time.time()
+
+    norm = normalize_title(title)
+    tokens = set(extract_story_tokens(title))
+    entities = set(extract_story_entities(title))
+    if not tokens:
+        return False, None
+
+    window_sec = EVENT_DEDUP_WINDOW_HOURS * 3600
+    for event in reversed(events):
+        ts = float(event.get("ts", 0))
+        if ts and (now_ts - ts) > window_sec:
+            continue
+
+        prev_norm = event.get("norm_title", "")
+        if prev_norm == norm:
+            return True, event.get("title", prev_norm)
+
+        prev_entities = set(event.get("entities") or extract_story_entities(event.get("title", "")))
+        if len(entities & prev_entities) >= 2 and (not ts or (now_ts - ts) <= 24 * 3600):
+            return True, event.get("title", prev_norm)
+
+        prev_tokens = set(event.get("tokens", []))
+        if not prev_tokens:
+            continue
+
+        overlap = tokens & prev_tokens
+        union = tokens | prev_tokens
+        jaccard = len(overlap) / len(union) if union else 0.0
+
+        # Same match/transfer across two outlets
+        if jaccard >= 0.45 or (len(overlap) >= 4 and jaccard >= 0.30):
+            return True, event.get("title", prev_norm)
+
+    return False, None
+
+
+def load_seen_events(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_seen_events(path: Path, events: list[dict], limit: int = 300) -> None:
+    trimmed = events[-limit:]
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(trimmed, indent=2))
+    tmp.replace(path)

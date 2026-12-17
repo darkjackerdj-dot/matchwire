@@ -1,1257 +1,1052 @@
-import json
-import sys
-import feedparser
 import html
+import json
 import re
 import subprocess
-import urllib.request
-from datetime import datetime, timezone
-from pathlib import Path
+import sys
 import textwrap
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin
+
+import feedparser
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+from news_filter import (
+    clean_text,
+    classify_story,
+    evaluate_main_football_news,
+)
 
 # ==========================================
-# MATCHWIRE — ANIMATED NEWS SHORT
+# MATCHWIRE — BROADCAST FOOTBALL SHORT
 # ==========================================
 
 WIDTH = 1080
 HEIGHT = 1920
 FPS = 30
-DURATION = 30
+
+# 3 scenes with 0.5s smoothleft xfade => 8.0 + 9.0 + 5.5 - 1.0 = 21.5s total
+SCENE_1_DUR = 8.0
+SCENE_2_DUR = 9.0
+SCENE_3_DUR = 5.5
+XFADE_DUR = 0.5
+TOTAL_DUR = SCENE_1_DUR + SCENE_2_DUR + SCENE_3_DUR - (2 * XFADE_DUR)
 
 OUTPUT = "matchwire_news_short.mp4"
+BGM_PATH = Path("music/matchwire_bgm.mp3")
 
 FEEDS = [
     ("BBC Sport", "https://feeds.bbci.co.uk/sport/football/rss.xml"),
     ("ESPN", "https://www.espn.com/espn/rss/soccer/news"),
+    ("The Guardian", "https://www.theguardian.com/football/rss"),
 ]
 
-FOOTBALL_WORDS = [
-    "football", "soccer",
-    "premier league", "champions league",
-    "europa league", "conference league",
-    "world cup", "euro", "euros",
-    "nations league", "qualifier", "qualifiers",
-    "international", "friendly", "fixture", "fixtures",
-    "fa cup", "carabao cup", "efl cup",
-    "championship", "league one", "league two",
-    "bundesliga", "serie a", "serie b",
-    "la liga", "ligue 1",
-    "mls", "nwsl",
-    "afcon", "african cup",
-    "copa america", "copa del rey",
-    "concacaf", "conmebol", "afc",
-    "uefa", "fifa",
-    "transfer", "manager", "coach",
-    "striker", "forward", "winger",
-    "midfielder", "defender", "centre-back",
-    "center-back", "full-back", "goalkeeper",
-    "captain", "player", "players",
-    "goal", "goals", "scored", "scores",
-    "assist", "assists",
-    "match", "matches", "win", "wins",
-    "defeat", "defeated", "draw",
-    "penalty", "penalties", "shootout", "shoot-out",
-    "extra time", "red card", "yellow card",
-    "var", "offside", "clean sheet",
-    "lineup", "line-up", "starting xi",
-    "substitute", "substitution", "squad",
-    "injury", "injured", "fitness",
-    "relegation", "promotion", "playoff", "playoffs",
-    "women's football", "women's",
-    "women football",
-    "youth football", "u21", "u20", "u19", "u18",
-    "arsenal", "chelsea", "liverpool",
-    "manchester united", "manchester city",
-    "tottenham", "newcastle", "aston villa",
-    "everton", "west ham", "brighton",
-    "fulham", "crystal palace", "nottingham forest",
-    "wolves", "bournemouth", "brentford",
-    "leeds", "sunderland",
-    "real madrid", "barcelona", "atletico madrid",
-    "bayern", "borussia dortmund",
-    "psg", "paris saint-germain",
-    "juventus", "inter milan", "ac milan",
-    "napoli", "roma", "neymar",
-]
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+FONT_PATHS = {
+    "black": [
+        "/usr/share/fonts/truetype/noto/NotoSans-Black.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-ExtraBold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ],
+    "bold": [
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ],
+    "semibold": [
+        "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ],
+    "medium": [
+        "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ],
+}
+
+BOILERPLATE_PATTERNS = (
+    "cookie",
+    "privacy policy",
+    "sign up",
+    "newsletter",
+    "subscribe",
+    "follow us",
+    "read more",
+    "advertisement",
+    "all rights reserved",
+    "photograph:",
+    "getty images",
+    "reuters",
+    "pa media",
+    "related:",
+    "listen to",
+    "watch:",
+    "javascript",
+)
+
+
+def load_font(weight: str, size: int) -> ImageFont.FreeTypeFont:
+    for path in FONT_PATHS.get(weight, FONT_PATHS["medium"]):
+        if Path(path).exists():
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
 
 
 # ==========================================
-# TEXT HELPERS
+# ARTICLE PARSING & ENRICHMENT
 # ==========================================
 
-def clean_text(text):
-    text = html.unescape(text or "")
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
+class _ArticleHTMLParser(HTMLParser):
+    """Lightweight HTML parser to extract meta tags, JSON-LD, and lead paragraphs."""
+
+    def __init__(self):
+        super().__init__()
+        self.meta: dict[str, str] = {}
+        self.paragraphs: list[str] = []
+        self.json_ld: list[str] = []
+        self._in_p = False
+        self._in_ld = False
+        self._in_skip = 0
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if tag == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").lower().strip()
+            content = attr_map.get("content", "").strip()
+            if key and content and key not in self.meta:
+                self.meta[key] = html.unescape(content)
+            return
+
+        if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption"):
+            if tag == "script" and "ld+json" in attr_map.get("type", "").lower():
+                self._in_ld = True
+                self._buf = []
+            else:
+                self._in_skip += 1
+            return
+
+        if tag == "p" and self._in_skip == 0:
+            self._in_p = True
+            self._buf = []
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption"):
+            if tag == "script" and self._in_ld:
+                raw = "".join(self._buf).strip()
+                if raw:
+                    self.json_ld.append(raw)
+                self._in_ld = False
+                self._buf = []
+            elif self._in_skip > 0:
+                self._in_skip -= 1
+            return
+
+        if tag == "p" and self._in_p:
+            text = clean_text("".join(self._buf))
+            if text:
+                self.paragraphs.append(text)
+            self._in_p = False
+            self._buf = []
+
+    def handle_data(self, data):
+        if self._in_p or self._in_ld:
+            self._buf.append(data)
 
 
-def is_football(title, summary):
-    text = f"{title} {summary}".lower()
-    return any(word in text for word in FOOTBALL_WORDS)
+def _is_valid_summary_sentence(text: str, title: str) -> bool:
+    if len(text) < 42 or len(text) > 360:
+        return False
+    lower = text.lower()
+    if any(pat in lower for pat in BOILERPLATE_PATTERNS):
+        return False
+    if lower.strip(" .:-") == title.lower().strip(" .:-"):
+        return False
+    return True
 
 
-def font(size, bold=False):
-    if bold:
-        path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    else:
-        path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-
-    return ImageFont.truetype(path, size)
-
-
-def centered(draw, text, y, fnt, fill):
-    box = draw.textbbox((0, 0), text, font=fnt)
-    w = box[2] - box[0]
-
-    draw.text(
-        ((WIDTH - w) // 2, y),
-        text,
-        font=fnt,
-        fill=fill
-    )
-
-
-def wrap_lines(text, width):
-    return textwrap.wrap(
-        text,
-        width=width,
-        break_long_words=False
-    )
-
-
-# ==========================================
-# GET NEWS
-# ==========================================
+def _extract_json_ld_fields(json_blobs: list[str]) -> tuple[str | None, str | None]:
+    image_url = None
+    desc = None
+    for blob in json_blobs:
+        try:
+            data = json.loads(blob)
+        except Exception:
+            continue
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if not desc and isinstance(item.get("description"), str):
+                desc = clean_text(item["description"])
+            if not image_url:
+                img = item.get("image")
+                if isinstance(img, str):
+                    image_url = html.unescape(img.strip())
+                elif isinstance(img, dict) and isinstance(img.get("url"), str):
+                    image_url = html.unescape(img["url"].strip())
+                elif isinstance(img, list) and img:
+                    first = img[0]
+                    if isinstance(first, str):
+                        image_url = html.unescape(first.strip())
+                    elif isinstance(first, dict) and isinstance(first.get("url"), str):
+                        image_url = html.unescape(first["url"].strip())
+    return image_url, desc
 
 
-def get_besoccer_news():
-    import requests
-    from bs4 import BeautifulSoup
-    from urllib.parse import urljoin
-
-    articles = []
-
-    url = "https://www.besoccer.com/news/latest"
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/140.0.0.0 Safari/537.36"
-        ),
-        "Accept": (
-            "text/html,application/xhtml+xml,"
-            "application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.google.com/",
-    }
+def _fetch_espn_api_details(article_url: str, title: str) -> dict:
+    """Fallback for ESPN articles where HTML scraping hits Akamai HTTP 202."""
+    out = {"image": None, "summary": ""}
+    id_match = re.search(r"/id/(\d+)", article_url or "")
+    story_id = id_match.group(1) if id_match else None
+    norm_target = clean_text(title).lower()
 
     try:
-        response = requests.get(
-            url,
-            headers=headers,
-            timeout=20
+        req = urllib.request.Request(
+            "https://site.api.espn.com/apis/site/v2/sports/soccer/all/news?limit=50",
+            headers={"User-Agent": BROWSER_HEADERS["User-Agent"], "Accept": "application/json"},
         )
-
-        response.raise_for_status()
-
-        soup = BeautifulSoup(
-            response.text,
-            "html.parser"
-        )
-
-        for item in soup.select(
-            "li.news-vertical, li.news-horizontal"
-        ):
-            link_tag = item.select_one(
-                "a.news[href]"
-            )
-
-            headline = item.select_one(
-                'h3[itemprop="headline"]'
-            )
-
-            teaser = item.select_one(
-                "p.teaser"
-            )
-
-            published = item.select_one(
-                'meta[itemprop="datePublished"]'
-            )
-
-            if not link_tag or not headline:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for item in data.get("articles", []):
+            web_url = ((item.get("links") or {}).get("web") or {}).get("href", "")
+            headline = clean_text(item.get("headline", "")).lower()
+            matched = (story_id and story_id in web_url) or (norm_target and norm_target == headline)
+            if not matched:
                 continue
+            images = item.get("images") or []
+            if images and isinstance(images[0], dict):
+                out["image"] = images[0].get("url")
+            out["summary"] = clean_text(item.get("description", ""))
+            return out
+    except Exception:
+        pass
+    return out
 
-            title = clean_text(
-                headline.get_text(" ", strip=True)
-            )
 
-            link = urljoin(
-                url,
-                link_tag.get("href", "")
-            )
+def fetch_article_details(article_url: str, title: str) -> dict:
+    """Fetch article page once to retrieve high-res image and clean summary paragraphs."""
+    result = {"image": None, "summary": "", "bullets": []}
+    if not article_url:
+        return result
 
-            summary = ""
+    raw_html = ""
+    try:
+        req = urllib.request.Request(article_url, headers=BROWSER_HEADERS)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            if getattr(resp, "status", 200) == 200:
+                raw_html = resp.read(1_500_000).decode("utf-8", errors="ignore")
+    except Exception as exc:
+        print(f"⚠️ Article page fetch skipped: {exc}")
 
-            if teaser:
-                summary = clean_text(
-                    teaser.get_text(" ", strip=True)
-                )
+    if raw_html:
+        parser = _ArticleHTMLParser()
+        try:
+            parser.feed(raw_html)
+        except Exception:
+            pass
 
-            published_dt = None
+        ld_image, ld_desc = _extract_json_ld_fields(parser.json_ld)
 
-            if published:
-                raw_date = published.get(
-                    "content",
-                    ""
-                ).strip()
+        for key in ("og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"):
+            candidate = parser.meta.get(key)
+            if candidate:
+                if candidate.startswith("//"):
+                    candidate = "https:" + candidate
+                elif candidate.startswith("/"):
+                    candidate = urljoin(article_url, candidate)
+                if not any(bad in candidate.lower() for bad in ("logo", "favicon", "placeholder", "default-image")):
+                    result["image"] = html.unescape(candidate)
+                    break
 
-                if raw_date:
-                    try:
-                        published_dt = datetime.fromisoformat(
-                            raw_date.replace(
-                                "Z",
-                                "+00:00"
-                            )
-                        )
-                    except Exception:
-                        published_dt = None
+        if not result["image"] and ld_image:
+            result["image"] = urljoin(article_url, ld_image)
 
-            if not title or not link:
-                continue
-
-            # BeSoccer is football-only.
-            # No FOOTBALL_WORDS filter.
-
-            score = 4
-
-            text_lower = (
-                f"{title} {summary}"
-            ).lower()
-
-            # BeSoccer scoring keywords.
-            # No football keyword filter is applied.
-            besoccer_news_words = [
-                "transfer", "signed", "signs", "joins", "leaves",
-                "appointed", "sacked", "injury", "injured",
-                "returns", "contract", "deal", "agrees",
-                "confirmed", "announced", "goal", "goals",
-                "win", "wins", "defeat", "draw", "match",
-                "champions league", "premier league",
-                "europa league", "world cup", "cup",
-                "manager", "managerial"
-            ]
-
-            for word in besoccer_news_words:
-                if word in text_lower:
-                    score += 2
-
-            if len(summary) >= 120:
-                score += 2
-
-            if len(summary) >= 250:
-                score += 1
-
-            if len(title) >= 45:
-                score += 1
-
-            if published_dt:
-                age_hours = (
-                    datetime.now(timezone.utc)
-                    - published_dt
-                ).total_seconds() / 3600
-
-                if age_hours > 48:
-                    continue
-
-                if age_hours <= 6:
-                    score += 8
-                elif age_hours <= 12:
-                    score += 6
-                elif age_hours <= 24:
-                    score += 4
-                elif age_hours <= 36:
-                    score += 2
-
-            articles.append({
-                "source": "BeSoccer",
-                "title": title,
-                "summary": summary,
-                "link": link,
-                "score": score
-            })
-
-        print(
-            f"   ✅ BeSoccer ({len(articles)} articles)"
+        meta_desc = clean_text(
+            parser.meta.get("og:description")
+            or parser.meta.get("description")
+            or parser.meta.get("twitter:description")
+            or ld_desc
+            or ""
         )
 
-    except Exception as e:
-        print(f"   ⚠️ BeSoccer: {e}")
+        candidates: list[str] = []
+        if _is_valid_summary_sentence(meta_desc, title):
+            candidates.append(meta_desc)
 
-    return articles
+        def _too_similar(a: str, b: str) -> bool:
+            ta = {w for w in re.findall(r"[a-z0-9]+", a.lower()) if len(w) > 3}
+            tb = {w for w in re.findall(r"[a-z0-9]+", b.lower()) if len(w) > 3}
+            if not ta or not tb:
+                return False
+            return (len(ta & tb) / len(ta | tb)) >= 0.45
+
+        for para in parser.paragraphs[:15]:
+            if _is_valid_summary_sentence(para, title):
+                if not any(_too_similar(para, existing) for existing in candidates):
+                    candidates.append(para)
+            if len(candidates) >= 3:
+                break
+
+        result["summary"] = candidates[0] if candidates else ""
+        result["bullets"] = _format_bullets(candidates)
+
+    if (not result["image"] or not result["bullets"]) and "espn." in article_url.lower():
+        espn_info = _fetch_espn_api_details(article_url, title)
+        if not result["image"] and espn_info.get("image"):
+            result["image"] = espn_info["image"]
+        if not result["summary"] and espn_info.get("summary"):
+            result["summary"] = espn_info["summary"]
+            result["bullets"] = _format_bullets([espn_info["summary"]])
+
+    return result
 
 
-def extract_entry_image(entry):
-    import html as html_lib
-    from urllib.parse import urljoin
+def _truncate_sentence(text: str, max_chars: int = 220) -> str:
+    text = clean_text(text)
+    if len(text) <= max_chars:
+        return text
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    if sentences and 40 <= len(sentences[0]) <= max_chars:
+        return sentences[0]
+    cut = text[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return cut + "..."
 
+
+def _format_bullets(paragraphs: list[str]) -> list[str]:
+    bullets: list[str] = []
+    for para in paragraphs:
+        sentences = re.split(r"(?<=[.!?])\s+", clean_text(para))
+        for sentence in sentences:
+            if len(sentence) < 32:
+                continue
+            bullets.append(_truncate_sentence(sentence, 220))
+            if len(bullets) >= 3:
+                return bullets
+    return bullets
+
+
+def _download_image(url: str, referer: str | None = None) -> Path | None:
+    if not url:
+        return None
+    clean_url = html.unescape(str(url)).strip()
+    if clean_url.startswith("//"):
+        clean_url = "https:" + clean_url
+
+    headers = {
+        "User-Agent": BROWSER_HEADERS["User-Agent"],
+        "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
+    }
+    if referer:
+        headers["Referer"] = referer
+
+    try:
+        req = urllib.request.Request(clean_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=14) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and not ctype.startswith("image/"):
+                return None
+            data = resp.read(10 * 1024 * 1024)
+
+        out_path = Path("matchwire_article_image.jpg")
+        out_path.write_bytes(data)
+
+        with Image.open(out_path) as im:
+            im_rgb = im.convert("RGB")
+            w, h = im_rgb.size
+            if w < 300 or h < 180:
+                print(f"⚠️ Image too small ({w}x{h}), seeking higher-res og:image.")
+                return None
+            im_rgb.save(out_path, "JPEG", quality=92)
+        return out_path
+    except Exception as exc:
+        print(f"⚠️ Image download skipped: {exc}")
+        return None
+
+
+def _build_stadium_fallback(accent: tuple[int, int, int]) -> Path:
+    """Create a rich procedural stadium floodlight backdrop if article image is unavailable."""
+    img = Image.new("RGB", (WIDTH, HEIGHT), (8, 13, 22))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    # Atmospheric top spotlight glow
+    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    gdraw.ellipse((140, -180, 940, 680), fill=(*accent, 55))
+    gdraw.ellipse((240, 260, 840, 920), fill=(16, 85, 70, 45))
+    glow = glow.filter(ImageFilter.GaussianBlur(95))
+    img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
+
+    # Subtle tactical pitch lines
+    pdraw = ImageDraw.Draw(img, "RGBA")
+    line_col = (255, 255, 255, 18)
+    pdraw.rectangle((80, 180, WIDTH - 80, 1280), outline=line_col, width=3)
+    pdraw.line((80, 730, WIDTH - 80, 730), fill=line_col, width=3)
+    pdraw.ellipse((390, 580, 690, 880), outline=line_col, width=3)
+
+    out_path = Path("matchwire_article_image.jpg")
+    img.save(out_path, "JPEG", quality=92)
+    return out_path
+
+
+def enrich_article(article: dict) -> dict:
+    """Enrich queued/RSS story with high-res image, summary, bullets, and classification."""
+    enriched = dict(article)
+    title = clean_text(enriched.get("title", ""))
+    link = enriched.get("link", "")
+
+    rss_image = enriched.get("image")
+    img_path = None
+
+    # Skip tiny Guardian RSS thumbnails (?width=140) upfront so we get full og:image
+    if rss_image and "width=140" not in rss_image:
+        img_path = _download_image(rss_image, referer=link)
+
+    details = fetch_article_details(link, title)
+
+    if img_path is None and details.get("image"):
+        img_path = _download_image(details["image"], referer=link)
+
+    if img_path is None and rss_image:
+        # Last chance with original RSS image if og:image failed
+        img_path = _download_image(rss_image, referer=link)
+
+    existing_summary = clean_text(enriched.get("summary", ""))
+    if not existing_summary and details.get("summary"):
+        enriched["summary"] = details["summary"]
+
+    bullets = details.get("bullets") or []
+    if not bullets and enriched.get("summary"):
+        bullets = _format_bullets([enriched["summary"]])
+    enriched["bullets"] = bullets
+
+    classification = classify_story(title, enriched.get("summary", ""))
+    enriched["classification"] = classification
+
+    if img_path is None:
+        img_path = _build_stadium_fallback(classification["accent"])
+        print("🏟️ Using procedural stadium backdrop.")
+    else:
+        print("🖼️ High-resolution article image ready.")
+
+    enriched["_image_path"] = str(img_path)
+    return enriched
+
+
+# ==========================================
+# RSS STANDALONE FALLBACK MODE
+# ==========================================
+
+def extract_entry_image(entry) -> str | None:
     def clean_url(value):
         if not value:
             return None
-
-        value = html_lib.unescape(str(value)).strip()
-
+        value = html.unescape(str(value)).strip()
         if value.startswith("//"):
             value = "https:" + value
-
         return value
 
-    def check_value(value):
-        if isinstance(value, str):
-            value = clean_url(value)
+    for field in ("media_content", "media_thumbnail", "image"):
+        val = entry.get(field)
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            url = clean_url(val[0].get("url") or val[0].get("href"))
+            if url:
+                return url
+        elif isinstance(val, dict):
+            url = clean_url(val.get("url") or val.get("href"))
+            if url:
+                return url
 
-            if value and any(
-                ext in value.lower()
-                for ext in [".jpg", ".jpeg", ".png", ".webp", ".avif"]
-            ):
-                return value
-
-        if isinstance(value, dict):
-            for key in (
-                "url",
-                "href",
-                "src",
-                "image",
-                "image_url",
-                "imagehref",
-                "content",
-            ):
-                result = check_value(value.get(key))
-                if result:
-                    return result
-
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                result = check_value(item)
-                if result:
-                    return result
-
-        return None
-
-    # media:content
-    result = check_value(entry.get("media_content"))
-    if result:
-        return result
-
-    # media:thumbnail
-    result = check_value(entry.get("media_thumbnail"))
-    if result:
-        return result
-
-    # media:group / nested media data
-    result = check_value(entry.get("media_group"))
-    if result:
-        return result
-
-    # RSS image fields
-    result = check_value(entry.get("image"))
-    if result:
-        return result
-
-    # RSS links / enclosures
-    links = entry.get("links") or []
-
-    for item in links:
-        if not isinstance(item, dict):
-            continue
-
-        href = clean_url(item.get("href"))
-        item_type = str(item.get("type") or "").lower()
-        rel = str(item.get("rel") or "").lower()
-
-        if href and (
-            item_type.startswith("image/")
-            or rel == "enclosure"
-            or any(
-                ext in href.lower()
-                for ext in [".jpg", ".jpeg", ".png", ".webp", ".avif"]
-            )
-        ):
-            return href
-
-    # Search RSS HTML for <img src="...">
-    raw_html = str(
-        entry.get("summary", "")
-        or entry.get("description", "")
-        or entry.get("content", "")
-    )
-
-    img_matches = re.findall(
-        r'<img[^>]+(?:src|data-src|data-original)=[\'"]([^\'"]+)[\'"]',
-        raw_html,
-        re.I
-    )
-
-    for value in img_matches:
-        result = clean_url(value)
-
-        if result:
-            return result
-
-    # Also search HTML for direct image URLs
-    direct_matches = re.findall(
-        r'https?://[^"\']+\.(?:jpg|jpeg|png|webp|avif)(?:\?[^"\']*)?',
-        raw_html,
-        re.I
-    )
-
-    for value in direct_matches:
-        result = clean_url(value)
-
-        if result:
-            return result
-
+    for item in entry.get("links") or []:
+        if isinstance(item, dict) and str(item.get("type", "")).startswith("image/"):
+            url = clean_url(item.get("href"))
+            if url:
+                return url
     return None
 
 
-def get_latest_news():
-
+def get_latest_news() -> dict:
     articles = []
-
-    print("📰 Checking Matchwire sources...")
-
-    # Words that usually indicate low-value or speculative stories
-    LOW_VALUE_WORDS = [
-        "rumour", "rumor", "gossip", "quiz", "rating",
-        "ratings", "predicted", "prediction", "dream team",
-        "best xi", "power ranking", "reaction", "opinion",
-        "watch", "live blog", "explained", "explainer"
-    ]
-
-    # Strong news signals
-    NEWS_WORDS = [
-        "transfer", "signed", "signs", "joins", "leaves",
-        "appointed", "sacked", "injury", "injured",
-        "returns", "contract", "deal", "agrees",
-        "confirmed", "announced", "goal", "goals",
-        "win", "wins", "defeat", "draw", "match",
-        "champions league", "premier league", "europa league",
-        "world cup", "cup", "manager", "managerial"
-    ]
+    print("📰 Checking Matchwire RSS sources...")
 
     for source, url in FEEDS:
-
         try:
-
             feed = feedparser.parse(url)
-
             for entry in feed.entries[:20]:
-
-                title = clean_text(
-                    entry.get("title", "")
-                )
-
-                summary = clean_text(
-                    entry.get("summary", "")
-                    or entry.get("description", "")
-                )
-
+                title = clean_text(entry.get("title", ""))
+                summary = clean_text(entry.get("summary", "") or entry.get("description", ""))
                 link = entry.get("link", "")
-
                 if not title or not link:
                     continue
 
-                if not is_football(title, summary):
-                    continue
-
-                text_lower = f"{title} {summary}".lower()
-
-                # Skip obvious low-value/speculative stories
-                if any(word in text_lower for word in LOW_VALUE_WORDS):
-                    continue
-
-                # Calculate a simple news-quality score
-                score = 0
-
-                # Strong football-news signals
-                for word in NEWS_WORDS:
-                    if word in text_lower:
-                        score += 2
-
-                # Prefer stories with useful summaries
-                if len(summary) >= 120:
-                    score += 2
-
-                if len(summary) >= 250:
-                    score += 1
-
-                # Prefer specific headlines over very short ones
-                if len(title) >= 45:
-                    score += 1
-
-                # Freshness scoring
-                published_time = entry.get("published_parsed")
-
-                if published_time:
-                    try:
-                        published_dt = datetime(
-                            *published_time[:6],
-                            tzinfo=timezone.utc
-                        )
-
-                        age_hours = (
-                            datetime.now(timezone.utc) - published_dt
-                        ).total_seconds() / 3600
-
-                        # Ignore stories older than 48 hours
-                        if age_hours > 48:
-                            continue
-
-                        # Give newer stories a stronger priority
-                        if age_hours <= 6:
-                            score += 8
-                        elif age_hours <= 12:
-                            score += 6
-                        elif age_hours <= 24:
-                            score += 4
-                        elif age_hours <= 36:
-                            score += 2
-
-                    except Exception:
-                        pass
-
-                # When running through YouTube automation, skip stories
-                # that have already been uploaded and continue to the next one.
-                if "--skip-seen" in sys.argv:
-                    seen_file = Path("youtube_seen.json")
-                    if seen_file.exists():
-                        try:
-                            seen = json.loads(
-                                seen_file.read_text()
-                            )
-                        except Exception:
-                            seen = []
-
-                        story_key = (
-                            title.strip().lower()
-                            + "|"
-                            + link.strip()
-                        )
-
-                        if story_key in seen:
-                            continue
-
-                articles.append({
+                story = {
                     "source": source,
                     "title": title,
                     "summary": summary,
                     "link": link,
+                    "published": entry.get("published") or entry.get("updated"),
                     "image": extract_entry_image(entry),
-                    "score": score
-                })
+                }
 
+                if "--skip-seen" in sys.argv:
+                    seen_file = Path("youtube_seen.json")
+                    if seen_file.exists():
+                        try:
+                            seen = json.loads(seen_file.read_text())
+                        except Exception:
+                            seen = []
+                        if (title.lower() + "|" + link.strip()) in seen:
+                            continue
+
+                ok, score, _ = evaluate_main_football_news(story)
+                if ok:
+                    story["score"] = score
+                    articles.append(story)
             print(f"   ✅ {source}")
-
-        except Exception as e:
-            print(f"   ⚠️ {source}: {e}")
-
-    # Add BeSoccer separately.
-    # BeSoccer is football-only, so no
-    # FOOTBALL_WORDS filter is applied.
-    besoccer_articles = []
-
-    # Apply the same YouTube duplicate-history protection
-    # to BeSoccer stories.
-    if "--skip-seen" in sys.argv:
-        seen_file = Path("youtube_seen.json")
-
-        if seen_file.exists():
-            try:
-                seen = json.loads(seen_file.read_text())
-            except Exception:
-                seen = []
-        else:
-            seen = []
-
-        filtered_besoccer = []
-
-        for article in besoccer_articles:
-            story_key = (
-                article["title"].strip().lower()
-                + "|"
-                + article["link"].strip()
-            )
-
-            if story_key in seen:
-                continue
-
-            filtered_besoccer.append(article)
-
-        besoccer_articles = filtered_besoccer
-
-    articles.extend(besoccer_articles)
+        except Exception as exc:
+            print(f"   ⚠️ {source}: {exc}")
 
     if not articles:
-        raise RuntimeError(
-            "No suitable football news found."
-        )
+        raise RuntimeError("No suitable main football news found.")
 
-    # Highest-quality story first.
-    # Original RSS order is used as the tie-breaker.
-    articles.sort(
-        key=lambda article: article["score"],
-        reverse=True
-    )
-
+    articles.sort(key=lambda a: a["score"], reverse=True)
     selected = articles[0]
-
-    print(f"   🎯 Quality score: {selected['score']}")
-
+    print(f"   🎯 Selected main story (score={selected['score']})")
     return selected
 
 
 # ==========================================
-# CREATE SLIDE
+# GRAPHICS & HUD RENDERING
 # ==========================================
-def extract_page_og_image(article_url):
-    """Fetch the article page and extract og:image / twitter:image."""
 
-    if not article_url:
-        return None
-
-    try:
-        request = urllib.request.Request(
-            article_url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (X11; Linux x86_64) "
-                    "AppleWebKit/537.36 "
-                    "Chrome/140 Safari/537.36"
-                ),
-                "Accept": (
-                    "text/html,application/xhtml+xml,"
-                    "application/xml;q=0.9,*/*;q=0.8"
-                ),
-            },
-        )
-
-        with urllib.request.urlopen(
-            request,
-            timeout=15
-        ) as response:
-            html = response.read().decode(
-                "utf-8",
-                errors="ignore"
-            )
-
-        patterns = [
-            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)',
-            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)',
-            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
-        ]
-
-        for pattern in patterns:
-            match = re.search(
-                pattern,
-                html,
-                re.I
-            )
-
-            if match:
-                image_url = match.group(1).strip()
-
-                if image_url.startswith("//"):
-                    image_url = "https:" + image_url
-
-                print(
-                    "🖼️ Article page image found."
-                )
-
-                return image_url
-
-    except Exception as e:
-        print(
-            f"⚠️ Article page image lookup failed: {e}"
-        )
-
-    return None
-
-
-def load_article_image(article):
-    cached = article.get("_image_path")
-
-    if cached and Path(cached).exists():
-        return cached
-
-    image_url = article.get("image")
-
-    # RSS image is missing on some ESPN stories.
-    # Fall back to the article page's og:image.
-    if not image_url:
-        image_url = extract_page_og_image(
-            article.get("link", "")
-        )
-
-        if image_url:
-            article["image"] = image_url
-
-    if not image_url:
-        return None
-
-    try:
-        request = urllib.request.Request(
-            image_url,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
-            },
-        )
-
-        with urllib.request.urlopen(
-            request,
-            timeout=15
-        ) as response:
-            content_type = (
-                response.headers.get("Content-Type") or ""
-            ).lower()
-
-            if not content_type.startswith("image/"):
-                return None
-
-            data = response.read(8 * 1024 * 1024)
-
-        temp_path = Path("matchwire_article_image.jpg")
-
-        with temp_path.open("wb") as f:
-            f.write(data)
-
-        # Validate + convert to JPEG so ffmpeg/Pillow gets a predictable file.
-        source_img = Image.open(temp_path).convert("RGB")
-
-        source_img.save(
-            temp_path,
-            "JPEG",
-            quality=90
-        )
-
-        article["_image_path"] = str(temp_path)
-
-        print("🖼️ Article image loaded.")
-        return str(temp_path)
-
-    except Exception as e:
-        print(f"⚠️ Article image unavailable: {e}")
-        return None
-
-
-def draw_article_image(draw, image_path, top=120, bottom=1800, darken=120):
-    if not image_path:
-        return False
-
-    try:
-        img = Image.open(image_path).convert("RGB")
-
-        available_h = bottom - top
-
-        fitted = ImageOps.fit(
-            img,
-            (WIDTH, available_h),
-            method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.5)
-        )
-
-        overlay = Image.new(
-            "RGBA",
-            fitted.size,
-            (0, 0, 0, darken)
-        )
-
-        fitted = fitted.convert("RGBA")
-        fitted.alpha_composite(overlay)
-
-        image_pos = (0, top)
-
-        # Replace existing background with the article visual.
-        canvas = Image.new(
-            "RGBA",
-            (WIDTH, HEIGHT),
-            (8, 13, 18, 255)
-        )
-
-        canvas.alpha_composite(
-            fitted,
-            image_pos
-        )
-
-        return canvas.convert("RGB")
-
-    except Exception as e:
-        print(f"⚠️ Image render failed: {e}")
-        return False
-
-
-
-def create_slide(index, article):
-
-    image_path = load_article_image(article)
-
-    # Keep the entire page on the clean Matchwire dark background.
-    # The article image is shown ONLY inside the dedicated image box
-    # on the first news slide.
-    img = Image.new(
-        "RGB",
-        (WIDTH, HEIGHT),
-        (8, 13, 18)
-    )
-
-    draw = ImageDraw.Draw(img)
-
-    # Strong dark bottom/top readability overlays
-    draw.rectangle(
-        (0, 0, WIDTH, 260),
-        fill=(8, 13, 18, 230)
-    )
-
-    draw.rectangle(
-        (0, 1480, WIDTH, HEIGHT),
-        fill=(8, 13, 18, 235)
-    )
-
-    # Matchwire accents
-    draw.rectangle(
-        (60, 80, 1020, 88),
-        fill=(0, 220, 195)
-    )
-
-    draw.rectangle(
-        (60, 1832, 1020, 1840),
-        fill=(0, 220, 195)
-    )
-
-    brand = font(66, True)
-    label = font(34, True)
-    title_font = font(54, True)
-    body = font(34)
-    small = font(28)
-
-    title_lines = wrap_lines(
-        article["title"],
-        25
-    )[:6]
-
-    # ======================================
-    # SLIDE 1 — NEWS FIRST
-    # ======================================
-
-    if index == 1:
-
-        draw.text(
-            (70, 135),
-            "⚡ NEWS ALERT",
-            font=label,
-            fill=(0, 220, 195)
-        )
-
-        y = 420
-
-        for line in title_lines:
-            centered(
-                draw,
-                line,
-                y,
-                title_font,
-                (250, 252, 252)
-            )
-            y += 82
-
-        centered(
-            draw,
-            article["source"].upper(),
-            1550,
-            small,
-            (190, 200, 203)
-        )
-
-        # ======================================
-        # ARTICLE IMAGE — AFTER HEADLINE
-        # ======================================
-        if image_path:
-            try:
-                article_img = Image.open(
-                    image_path
-                ).convert("RGB")
-
-                image_top = y + 25
-                image_bottom = 1430
-                image_width = 940
-                image_height = max(
-                    220,
-                    image_bottom - image_top
-                )
-
-                fitted = ImageOps.fit(
-                    article_img,
-                    (image_width, image_height),
-                    method=Image.Resampling.LANCZOS,
-                    centering=(0.5, 0.5)
-                )
-
-                # Slight dark overlay for a premium look
-                fitted_rgba = fitted.convert("RGBA")
-
-                overlay = Image.new(
-                    "RGBA",
-                    fitted_rgba.size,
-                    (0, 0, 0, 25)
-                )
-
-                fitted_rgba.alpha_composite(
-                    overlay
-                )
-
-                img.paste(
-                    fitted_rgba.convert("RGB"),
-                    (70, image_top)
-                )
-
-                # Image border
-                draw.rounded_rectangle(
-                    (
-                        70,
-                        image_top,
-                        70 + image_width,
-                        image_top + image_height
-                    ),
-                    radius=24,
-                    outline=(0, 220, 195),
-                    width=4
-                )
-
-            except Exception as e:
-                print(
-                    f"⚠️ Slide image placement failed: {e}"
-                )
-
-
-        centered(
-            draw,
-            "MATCHWIRE",
-            1640,
-            brand,
-            (245, 248, 248)
-        )
-
-    # ======================================
-    # SLIDE 2 — IMAGE + HEADLINE
-    # ======================================
-
-    elif index == 2:
-
-        draw.text(
-            (70, 150),
-            "LATEST FOOTBALL NEWS",
-            font=label,
-            fill=(0, 220, 195)
-        )
-
-        y = 1420
-
-        for line in title_lines:
-            centered(
-                draw,
-                line,
-                y,
-                font(46, True),
-                (248, 250, 250)
-            )
-            y += 68
-
-    # ======================================
-    # SLIDE 3 — WHAT HAPPENED
-    # ======================================
-
-    elif index == 3:
-
-        draw.text(
-            (70, 150),
-            "WHAT HAPPENED",
-            font=label,
-            fill=(0, 220, 195)
-        )
-
-        # Use the real feed summary when available.
-        summary = article.get("summary", "").strip()
-
-        if summary:
-            summary_lines = wrap_lines(
-                summary,
-                42
-            )[:8]
-
-            y = 430
-
-            for line in summary_lines:
-                centered(
-                    draw,
-                    line,
-                    y,
-                    body,
-                    (238, 242, 244)
-                )
-                y += 62
+def _wrap_for_pixel_width(draw: ImageDraw.ImageDraw, text: str, fnt: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
+    words = text.split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        bbox = draw.textbbox((0, 0), candidate, font=fnt)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = candidate
         else:
-            centered(
-                draw,
-                "Latest football update",
-                620,
-                font(48, True),
-                (240, 245, 245)
-            )
-
-            centered(
-                draw,
-                "from Matchwire.",
-                700,
-                body,
-                (215, 222, 225)
-            )
-
-        centered(
-            draw,
-            f"Source: {article['source']}",
-            1580,
-            small,
-            (180, 190, 194)
-        )
-
-    # ======================================
-    # SLIDE 4 — MATCHWIRE CTA
-    # ======================================
-
-    else:
-
-        centered(
-            draw,
-            "MATCHWIRE",
-            520,
-            font(76, True),
-            (245, 248, 248)
-        )
-
-        centered(
-            draw,
-            "SOURCE-LINKED FOOTBALL NEWS",
-            650,
-            label,
-            (0, 220, 195)
-        )
-
-        centered(
-            draw,
-            "Read the full story",
-            850,
-            font(48, True),
-            (238, 242, 244)
-        )
-
-        centered(
-            draw,
-            article["source"],
-            960,
-            font(42, True),
-            (205, 212, 215)
-        )
-
-        centered(
-            draw,
-            "Follow @matchwirenews",
-            1190,
-            font(54, True),
-            (240, 245, 245)
-        )
-
-        centered(
-            draw,
-            "FAST  •  FOOTBALL  •  SOURCE-LINKED",
-            1335,
-            small,
-            (190, 200, 203)
-        )
-
-        centered(
-            draw,
-            "Football news, without the noise.",
-            1450,
-            body,
-            (220, 225, 228)
-        )
-
-    path = f"matchwire_slide_{index}.png"
-
-    img.save(path)
-
-    return path
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
 
 
-# ==========================================
-# CREATE VIDEO
-# ==========================================
+def _fit_headline(draw: ImageDraw.ImageDraw, text: str, max_width: int, max_lines: int = 5):
+    for size in (60, 54, 48, 43, 38):
+        fnt = load_font("black", size)
+        lines = _wrap_for_pixel_width(draw, text, fnt, max_width)
+        if len(lines) <= max_lines:
+            return fnt, lines, int(size * 1.18)
+    fnt = load_font("black", 38)
+    lines = _wrap_for_pixel_width(draw, text, fnt, max_width)[:max_lines]
+    return fnt, lines, 45
 
-def create_video(slides):
-    duration = 7.5
 
-    if not slides:
-        raise ValueError("No slides provided")
+def _draw_pill(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    text: str,
+    fnt: ImageFont.FreeTypeFont,
+    bg_color: tuple[int, int, int, int],
+    text_color: tuple[int, int, int, int],
+    pad_x: int = 24,
+    pad_y: int = 12,
+    outline: tuple[int, int, int, int] | None = None,
+    dot_color: tuple[int, int, int, int] | None = None,
+) -> int:
+    """Draw a rounded broadcast badge pill and return its right x-coordinate."""
+    x, y = xy
+    bbox = draw.textbbox((0, 0), text, font=fnt)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    dot_offset = 24 if dot_color else 0
+    pw = tw + pad_x * 2 + dot_offset
+    ph = th + pad_y * 2
 
-    total_duration = duration * len(slides)
-    inputs = []
-    filters = []
+    draw.rounded_rectangle((x, y, x + pw, y + ph), radius=ph // 2, fill=bg_color, outline=outline, width=2 if outline else 0)
+    if dot_color:
+        r = 7
+        cx = x + pad_x + r
+        cy = y + ph // 2
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=dot_color)
 
-    for i, slide in enumerate(slides):
-        inputs += [
-            "-loop", "1",
-            "-framerate", str(FPS),
-            "-t", str(duration),
-            "-i", slide
-        ]
-        filters.append(
-            f"[{i}:v]scale={WIDTH}:{HEIGHT},fps={FPS},format=yuv420p[v{i}]"
-        )
+    tx = x + pad_x + dot_offset
+    ty = y + (ph - th) // 2 - bbox[1]
+    draw.text((tx, ty), text, font=fnt, fill=text_color)
+    return x + pw
 
-    concat = "".join(f"[v{i}]" for i in range(len(slides)))
-    filters.append(
-        f"{concat}concat=n={len(slides)}:v=1:a=0[outv]"
+
+def _draw_header(draw: ImageDraw.ImageDraw, badge_text: str, accent: tuple[int, int, int], right_tag: str | None = None):
+    brand_font = load_font("black", 24)
+    badge_font = load_font("bold", 24)
+
+    next_x = _draw_pill(
+        draw,
+        (68, 156),
+        "MATCHWIRE",
+        brand_font,
+        bg_color=(12, 19, 30, 225),
+        text_color=(248, 250, 252, 255),
+        outline=(*accent, 210),
+        dot_color=(255, 59, 92, 255),
+        pad_x=22,
+        pad_y=12,
     )
 
-    audio_index = len(slides)
-    inputs += [
-        "-stream_loop", "-1",
-        "-i", "music/matchwire_bgm.mp3"
+    _draw_pill(
+        draw,
+        (next_x + 14, 156),
+        badge_text.upper(),
+        badge_font,
+        bg_color=(*accent, 245),
+        text_color=(8, 13, 20, 255),
+        pad_x=22,
+        pad_y=12,
+    )
+
+    if right_tag:
+        tag_font = load_font("bold", 22)
+        bbox = draw.textbbox((0, 0), right_tag, font=tag_font)
+        tw = bbox[2] - bbox[0]
+        _draw_pill(
+            draw,
+            (932 - (tw + 36), 158),
+            right_tag,
+            tag_font,
+            bg_color=(12, 19, 30, 200),
+            text_color=(210, 220, 230, 255),
+            outline=(255, 255, 255, 55),
+            pad_x=18,
+            pad_y=11,
+        )
+
+
+def _draw_emblem(size: int, accent: tuple[int, int, int]) -> Image.Image:
+    """Render an anti-aliased geometric Matchwire shield/pulse emblem using 4x supersampling."""
+    scale = 4
+    s = size * scale
+    emblem = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(emblem)
+
+    cx, cy = s // 2, s // 2
+    r_outer = int(s * 0.44)
+    r_inner = int(s * 0.36)
+
+    d.ellipse((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), fill=(12, 20, 32, 240), outline=(*accent, 255), width=14)
+    d.ellipse((cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner), outline=(255, 255, 255, 45), width=6)
+
+    # Stylized broadcast M / pulse waveform inside emblem
+    pts = [
+        (cx - int(s * 0.22), cy + int(s * 0.12)),
+        (cx - int(s * 0.12), cy - int(s * 0.14)),
+        (cx, cy + int(s * 0.05)),
+        (cx + int(s * 0.12), cy - int(s * 0.14)),
+        (cx + int(s * 0.22), cy + int(s * 0.12)),
+    ]
+    d.line(pts, fill=(*accent, 255), width=22, joint="curve")
+
+    return emblem.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def prepare_backgrounds(image_path: str, accent: tuple[int, int, int]) -> tuple[Path, Path, Path]:
+    src = Image.open(image_path).convert("RGB")
+
+    # BG 1: Clean upper-focused full-bleed crop for Scene 1 Hero
+    bg1 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.28))
+    bg1_path = Path("matchwire_bg_1.jpg")
+    bg1.save(bg1_path, "JPEG", quality=92)
+
+    # BG 2: Blurred, darkened atmospheric backdrop for Scene 2 Facts
+    bg2 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    bg2 = bg2.filter(ImageFilter.GaussianBlur(28))
+    dark2 = Image.new("RGBA", (WIDTH, HEIGHT), (8, 13, 22, 185))
+    bg2 = Image.alpha_composite(bg2.convert("RGBA"), dark2).convert("RGB")
+    bg2_path = Path("matchwire_bg_2.jpg")
+    bg2.save(bg2_path, "JPEG", quality=90)
+
+    # BG 3: Deep stadium spotlight backdrop for Scene 3 Outro
+    bg3 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    bg3 = bg3.filter(ImageFilter.GaussianBlur(36))
+    dark3 = Image.new("RGBA", (WIDTH, HEIGHT), (7, 11, 19, 205))
+    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((120, 320, 960, 1180), fill=(*accent, 52))
+    glow = glow.filter(ImageFilter.GaussianBlur(110))
+    bg3 = Image.alpha_composite(bg3.convert("RGBA"), dark3)
+    bg3 = Image.alpha_composite(bg3, glow).convert("RGB")
+    bg3_path = Path("matchwire_bg_3.jpg")
+    bg3.save(bg3_path, "JPEG", quality=90)
+
+    return bg1_path, bg2_path, bg3_path
+
+
+def create_hud_overlays(article: dict) -> tuple[Path, Path, Path]:
+    cls = article["classification"]
+    accent = cls["accent"]
+    badge = cls["badge"]
+    title = clean_text(article["title"])
+    source = clean_text(article["source"]).upper()
+    bullets = article.get("bullets") or []
+
+    # ------------------------------------------
+    # HUD 1 — HERO BREAKING NEWS
+    # ------------------------------------------
+    hud1 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d1 = ImageDraw.Draw(hud1)
+
+    # Top contrast scrim
+    for y in range(0, 300):
+        alpha = int(205 * (1 - y / 300) ** 1.4)
+        d1.line((0, y, WIDTH, y), fill=(8, 13, 22, alpha))
+
+    # Bottom smooth fade scrim for headline card
+    for y in range(680, HEIGHT):
+        if y < 1040:
+            ratio = (y - 680) / 360.0
+            alpha = int(242 * (ratio ** 1.35))
+        else:
+            alpha = 242
+        d1.line((0, y, WIDTH, y), fill=(8, 13, 22, alpha))
+
+    # Progress bar dark track at top edge (y=0..8)
+    d1.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
+
+    _draw_header(d1, badge, accent, right_tag="LATEST")
+
+    headline_font, headline_lines, line_step = _fit_headline(d1, title, max_width=820, max_lines=5)
+    total_text_h = len(headline_lines) * line_step
+    start_y = max(920, min(1160, 1370 - total_text_h))
+
+    # Glowing vertical accent bar next to headline
+    d1.rounded_rectangle((68, start_y + 8, 78, start_y + total_text_h - 8), radius=5, fill=(*accent, 255))
+
+    y_cur = start_y
+    for line in headline_lines:
+        d1.text((100, y_cur + 3), line, font=headline_font, fill=(0, 0, 0, 195))
+        d1.text((98, y_cur), line, font=headline_font, fill=(248, 250, 252, 255))
+        y_cur += line_step
+
+    # Source bar inside safe zone
+    meta_font = load_font("semibold", 26)
+    _draw_pill(
+        d1,
+        (68, 1425),
+        f"SOURCE: {source}",
+        meta_font,
+        bg_color=(18, 28, 44, 225),
+        text_color=(215, 225, 235, 255),
+        outline=(*accent, 140),
+        pad_x=24,
+        pad_y=13,
+    )
+
+    hud1_path = Path("matchwire_hud_1.png")
+    hud1.save(hud1_path)
+
+    # ------------------------------------------
+    # HUD 2 — KEY DETAILS / WHAT HAPPENED
+    # ------------------------------------------
+    hud2 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d2 = ImageDraw.Draw(hud2)
+
+    d2.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
+    _draw_header(d2, "WHAT HAPPENED", accent, right_tag=source)
+
+    # Frosted dark glass card inside safe zone — precompute bullets layout so card hugs content cleanly
+    recap_font = load_font("bold", 34)
+    recap_lines = _wrap_for_pixel_width(d2, title, recap_font, 780)[:3]
+
+    if not bullets:
+        bullets = [
+            f"{source} reports major developments in this {badge.lower()} story.",
+            "Tap the link in the description for the complete official article and full match coverage.",
+        ]
+
+    header_h = 46 + len(recap_lines) * 44 + 16 + 44
+    max_card_bottom = 1495
+    avail_h = max_card_bottom - (256 + header_h + 45)
+    bullet_font_size = 35 if len(bullets) == 1 else (32 if len(bullets) == 2 else 29)
+    num_font = load_font("black", 22)
+
+    rendered_bullets: list[list[str]] = []
+    b_font = load_font("medium", bullet_font_size)
+    b_line_h = int(bullet_font_size * 1.36)
+
+    while bullet_font_size >= 23:
+        b_font = load_font("medium", bullet_font_size)
+        b_line_h = int(bullet_font_size * 1.36)
+        rendered_bullets = [_wrap_for_pixel_width(d2, b, b_font, 700)[:5] for b in bullets]
+        total_est = sum(max(len(lines) * b_line_h, 52) + 36 for lines in rendered_bullets)
+        if total_est <= avail_h:
+            break
+        bullet_font_size -= 2
+
+    content_h = sum(max(len(lines) * b_line_h, 52) + 36 for lines in rendered_bullets)
+    card_h = min(max_card_bottom - 256, max(540, header_h + content_h + 40))
+    # Vertically balance the glass card inside the safe zone (y: 260..1495)
+    card_top = 260 + max(0, (1220 - card_h) // 4)
+    card_bottom = min(max_card_bottom, card_top + card_h)
+
+    d2.rounded_rectangle((68, card_top, 932, card_bottom), radius=30, fill=(11, 18, 30, 224), outline=(*accent, 135), width=3)
+
+    cy = card_top + 46
+    for line in recap_lines:
+        d2.text((108, cy), line, font=recap_font, fill=(248, 250, 252, 255))
+        cy += 44
+
+    cy += 16
+    d2.rounded_rectangle((108, cy, 248, cy + 6), radius=3, fill=(*accent, 255))
+    d2.rectangle((258, cy + 2, 892, cy + 4), fill=(255, 255, 255, 35))
+    cy += 38
+
+    for idx, wrapped in enumerate(rendered_bullets, start=1):
+        badge_box = (108, cy + 4, 160, cy + 48)
+        d2.rounded_rectangle(badge_box, radius=12, fill=(*accent, 38), outline=(*accent, 200), width=2)
+        num_str = f"0{idx}"
+        nb = d2.textbbox((0, 0), num_str, font=num_font)
+        d2.text(
+            (108 + (52 - (nb[2] - nb[0])) // 2, cy + 4 + (44 - (nb[3] - nb[1])) // 2 - nb[1]),
+            num_str,
+            font=num_font,
+            fill=(*accent, 255),
+        )
+
+        text_y = cy
+        for line in wrapped:
+            d2.text((182, text_y), line, font=b_font, fill=(228, 236, 244, 255))
+            text_y += b_line_h
+
+        cy = max(text_y + 32, cy + 80)
+        if cy > card_bottom - 40:
+            break
+
+    hud2_path = Path("matchwire_hud_2.png")
+    hud2.save(hud2_path)
+
+    # ------------------------------------------
+    # HUD 3 — MATCHWIRE CTA OUTRO
+    # ------------------------------------------
+    hud3 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d3 = ImageDraw.Draw(hud3)
+
+    d3.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
+
+    center_x = 520  # Visually centered while staying clear of right-side Shorts buttons
+    emblem = _draw_emblem(190, accent)
+    hud3.alpha_composite(emblem, (center_x - 95, 390))
+
+    brand_big = load_font("black", 76)
+    bw = d3.textbbox((0, 0), "MATCHWIRE", font=brand_big)
+    d3.text((center_x - (bw[2] - bw[0]) // 2, 625), "MATCHWIRE", font=brand_big, fill=(248, 250, 252, 255))
+
+    sub_font = load_font("bold", 28)
+    sub_text = "MAIN FOOTBALL NEWS  •  ZERO NOISE"
+    sw = d3.textbbox((0, 0), sub_text, font=sub_font)
+    d3.text((center_x - (sw[2] - sw[0]) // 2, 730), sub_text, font=sub_font, fill=(*accent, 255))
+
+    # Clean glass CTA panel
+    d3.rounded_rectangle((100, 840, 940, 1290), radius=30, fill=(12, 20, 32, 224), outline=(*accent, 145), width=3)
+
+    cta_h = load_font("bold", 40)
+    cta_b = load_font("medium", 30)
+    for txt, y_pos, fnt, col in (
+        ("Follow @matchwirenews", 900, cta_h, (248, 250, 252, 255)),
+        (f"Source: {source}", 995, cta_b, (205, 216, 226, 255)),
+        ("Full article link in description", 1065, cta_b, (205, 216, 226, 255)),
+        ("Subscribe for daily football updates", 1165, load_font("bold", 30), (*accent, 255)),
+    ):
+        bb = d3.textbbox((0, 0), txt, font=fnt)
+        d3.text((center_x - (bb[2] - bb[0]) // 2, y_pos), txt, font=fnt, fill=col)
+
+    hud3_path = Path("matchwire_hud_3.png")
+    hud3.save(hud3_path)
+
+    return hud1_path, hud2_path, hud3_path
+
+
+# ==========================================
+# VIDEO RENDERING WITH FFMPEG
+# ==========================================
+
+def create_video(
+    bg_paths: tuple[Path, Path, Path],
+    hud_paths: tuple[Path, Path, Path],
+    accent: tuple[int, int, int],
+) -> None:
+    bg1, bg2, bg3 = bg_paths
+    hud1, hud2, hud3 = hud_paths
+
+    f1 = int(SCENE_1_DUR * FPS)
+    f2 = int(SCENE_2_DUR * FPS)
+    f3 = int(SCENE_3_DUR * FPS)
+    accent_hex = "0x{:02x}{:02x}{:02x}".format(*accent)
+
+    inputs = [
+        "-i", str(bg1),
+        "-loop", "1", "-framerate", str(FPS), "-t", str(SCENE_1_DUR), "-i", str(hud1),
+        "-i", str(bg2),
+        "-loop", "1", "-framerate", str(FPS), "-t", str(SCENE_2_DUR), "-i", str(hud2),
+        "-i", str(bg3),
+        "-loop", "1", "-framerate", str(FPS), "-t", str(SCENE_3_DUR), "-i", str(hud3),
     ]
 
-    filters.append(
-        f"[{audio_index}:a]volume=0.18,"
-        f"atrim=duration={total_duration},"
-        f"afade=t=in:st=0:d=1,"
-        f"afade=t=out:st={total_duration - 2}:d=2[bgm]"
-    )
+    has_bgm = BGM_PATH.exists()
+    if has_bgm:
+        inputs += ["-stream_loop", "-1", "-i", str(BGM_PATH)]
+
+    offset_1 = SCENE_1_DUR - XFADE_DUR
+    offset_2 = offset_1 + SCENE_2_DUR - XFADE_DUR
+
+    filter_parts = [
+        # Scene 1: smooth slow push-in zoom + HUD overlay
+        f"[0:v]scale=1620:2880,zoompan=z='min(zoom+0.0005,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f1}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg0]",
+        "[bg0][1:v]overlay=0:0:shortest=1,format=yuv420p[s0]",
+
+        # Scene 2: slow subtle drift/zoom on blurred backdrop + glass card HUD
+        f"[2:v]scale=1620:2880,zoompan=z='1.04+0.04*(on/{f2})':x='(iw-iw/zoom)*0.5':y='(ih-ih/zoom)*0.5':d={f2}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg1]",
+        "[bg1][3:v]overlay=0:0:shortest=1,format=yuv420p[s1]",
+
+        # Scene 3: smooth zoom-out outro + emblem HUD
+        f"[4:v]scale=1620:2880,zoompan=z='max(1.10-0.0007*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f3}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg2]",
+        "[bg2][5:v]overlay=0:0:shortest=1,format=yuv420p[s2]",
+
+        # Smooth cross-slide transitions
+        f"[s0][s1]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_1}[x01]",
+        f"[x01][s2]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_2}[merged]",
+
+        # Animated progress bar gliding cleanly inside the top track (x: 68..932, y: 126)
+        f"color=c={accent_hex}:s=864x6:d={TOTAL_DUR}:r={FPS}[pbar]",
+        f"[merged][pbar]overlay=x='68-864+864*(t/{TOTAL_DUR})':y=126:shortest=1[rawv]",
+        "[rawv]crop=864:6:68:126[clip_unused];" if False else "[rawv]drawbox=x=0:y=126:w=68:h=6:color=0x080d16@1:t=fill,drawbox=x=932:y=126:w=148:h=6:color=0x080d16@1:t=fill,format=yuv420p[outv]",
+    ]
+
+    # Wait: let's mask the progress bar cleanly without overwriting the scene background at x<68 or x>932!
+    # Instead of solid drawbox over the photo, use `geq`/crop on pbar OR pad? Even simpler:
+    # Make a 864x6 color bar and mask it with a 1080x6 transparent strip? Actually, `crop` on [pbar] with dynamic width isn't needed if we mask with `[pbar]scale=...` or simply place the full-width progress bar along y=126 across 0..1080!
+    # A full-width 6px progress bar at y=126 across 0..1080 looks even cleaner (no side masking needed)!
+
+    filter_parts = [
+        f"[0:v]scale=1620:2880,zoompan=z='min(zoom+0.0005,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f1}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg0]",
+        "[bg0][1:v]overlay=0:0:shortest=1,format=yuv420p[s0]",
+        f"[2:v]scale=1620:2880,zoompan=z='1.04+0.04*(on/{f2})':x='(iw-iw/zoom)*0.5':y='(ih-ih/zoom)*0.5':d={f2}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg1]",
+        "[bg1][3:v]overlay=0:0:shortest=1,format=yuv420p[s1]",
+        f"[4:v]scale=1620:2880,zoompan=z='max(1.10-0.0007*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f3}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg2]",
+        "[bg2][5:v]overlay=0:0:shortest=1,format=yuv420p[s2]",
+        f"[s0][s1]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_1}[x01]",
+        f"[x01][s2]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_2}[merged]",
+        f"color=c={accent_hex}:s={WIDTH}x8:d={TOTAL_DUR}:r={FPS}[pbar]",
+        f"[merged][pbar]overlay=x='-{WIDTH}+{WIDTH}*(t/{TOTAL_DUR})':y=0:shortest=1,format=yuv420p[outv]",
+    ]
+
+    if has_bgm:
+        filter_parts.append(
+            f"[6:a]volume=0.22,atrim=duration={TOTAL_DUR},"
+            f"afade=t=in:st=0:d=0.8,"
+            f"afade=t=out:st={TOTAL_DUR - 1.8}:d=1.8[bgm]"
+        )
+        map_args = ["-map", "[outv]", "-map", "[bgm]", "-c:a", "aac", "-b:a", "192k"]
+    else:
+        map_args = ["-map", "[outv]"]
 
     command = [
-        "ffmpeg", "-hide_banner", "-y",
-        "-threads", "1",
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-y",
+        "-threads", "2",
         *inputs,
-        "-filter_complex", ";".join(filters),
-        "-map", "[outv]", "-map", "[bgm]",
-        "-t", str(total_duration),
-        "-c:v", "libx264", "-threads", "1",
-        "-preset", "veryfast", "-crf", "23",
+        "-filter_complex", ";".join(filter_parts),
+        *map_args,
+        "-t", str(TOTAL_DUR),
+        "-c:v", "libx264",
+        "-threads", "2",
+        "-preset", "fast",
+        "-crf", "20",
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart",
-        OUTPUT
+        OUTPUT,
     ]
 
     subprocess.run(command, check=True)
 
 
 def main():
-
-    print()
     print("=================================")
-    print("MATCHWIRE ANIMATED NEWS SHORT")
+    print("MATCHWIRE BROADCAST SHORT BUILDER")
     print("=================================")
-    print()
 
-    article = None
-
-    # Queue mode: render the exact story supplied by the
-    # YouTube queue client instead of selecting a new story.
     if "--story-file" in sys.argv:
-        try:
-            index = sys.argv.index("--story-file")
-
-            if index + 1 >= len(sys.argv):
-                raise RuntimeError("Missing story file path")
-
-            story_file = Path(sys.argv[index + 1])
-
-            article = json.loads(
-                story_file.read_text()
-            )
-
-            required = ["title", "source", "link"]
-
-            for field in required:
-                if field not in article:
-                    raise RuntimeError(
-                        f"Queued story missing field: {field}"
-                    )
-
-            print("📦 Queue story loaded.")
-
-        except Exception as e:
-            raise RuntimeError(
-                f"Could not load queued story: {e}"
-            )
-
+        idx = sys.argv.index("--story-file")
+        if idx + 1 >= len(sys.argv):
+            raise RuntimeError("Missing story file path")
+        story_file = Path(sys.argv[idx + 1])
+        article = json.loads(story_file.read_text())
+        for field in ("title", "source", "link"):
+            if field not in article:
+                raise RuntimeError(f"Queued story missing field: {field}")
+        print("📦 Queue story loaded.")
     else:
         article = get_latest_news()
 
-    print()
+    if "--metadata-only" in sys.argv:
+        Path("matchwire_latest.json").write_text(
+            json.dumps(
+                {
+                    "title": article["title"],
+                    "source": article["source"],
+                    "link": article["link"],
+                },
+                indent=2,
+            )
+        )
+        return
+
+    enriched = enrich_article(article)
+    cls = enriched["classification"]
+
     Path("matchwire_latest.json").write_text(
         json.dumps(
             {
-                "title": article["title"],
-                "source": article["source"],
-                "link": article["link"]
+                "title": enriched["title"],
+                "source": enriched["source"],
+                "link": enriched["link"],
+                "summary": enriched.get("summary", ""),
+                "bullets": enriched.get("bullets", []),
+                "badge": cls["badge"],
+                "hashtags": cls["hashtags"],
+                "tags": cls["tags"],
             },
-            indent=2
+            indent=2,
         )
     )
 
-    print("📰 Selected story:")
-    print(article["title"])
-    print()
-    print("🌐 Source:", article["source"])
-    print("🔗 Link:", article["link"])
-    print()
+    print(f"📰 Story: {enriched['title']}")
+    print(f"🏷️ Category: {cls['badge']} | Source: {enriched['source']}")
 
-    if "--metadata-only" in sys.argv:
-        print("ℹ️ Metadata-only mode: skipping slide/video generation.")
-        print()
-        return
+    bg_paths = prepare_backgrounds(enriched["_image_path"], cls["accent"])
+    hud_paths = create_hud_overlays(enriched)
 
-    slides = []
+    print(f"🎬 Rendering {TOTAL_DUR:.1f}s broadcast Short (1080x1920 @ {FPS}fps)...")
+    create_video(bg_paths, hud_paths, cls["accent"])
 
-    for i in range(1, 5):
-
-        print(f"🎨 Creating slide {i}/4...")
-
-        slides.append(
-            create_slide(
-                i,
-                article
-            )
-        )
-
-    print()
-    print("🎬 Rendering 30-second video...")
-
-    create_video(slides)
-
-    print()
-    print("=================================")
-    print("✅ MATCHWIRE SHORT READY")
-    print("=================================")
-    print()
-    print("📁 File:", OUTPUT)
-    print("📐 Size: 1080x1920")
-    print("⏱️ Duration: 30 seconds")
-    print("📰 Source:", article["source"])
-    print()
+    print(f"✅ Matchwire Short ready: {OUTPUT} ({TOTAL_DUR:.1f}s)")
 
 
 if __name__ == "__main__":
