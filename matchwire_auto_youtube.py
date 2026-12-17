@@ -1,5 +1,6 @@
 import fcntl
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from news_filter import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-VENV_PYTHON = str(BASE_DIR / "venv" / "bin" / "python")
+PYTHON_BIN = sys.executable
 
 VIDEO = BASE_DIR / "matchwire_news_short.mp4"
 SEEN_FILE = BASE_DIR / "youtube_seen.json"
@@ -43,6 +44,7 @@ QUEUE_TOKEN_FILE = BASE_DIR / ".youtube_queue_token"
 QUEUE_STORY_FILE = BASE_DIR / "matchwire_queue_story.json"
 TOKEN_FILE = BASE_DIR / "youtube_token.json"
 LOCK_FILE = BASE_DIR / ".matchwire_youtube.lock"
+LOCAL_DISABLE_FILE = BASE_DIR / ".disable_local_uploader"
 
 COOLDOWN_FILE = BASE_DIR / ".youtube_upload_cooldown.json"
 COOLDOWN_SECONDS = 24 * 60 * 60
@@ -181,7 +183,7 @@ def create_news_short(queue_story: dict) -> None:
     log("🎬 Creating Matchwire Broadcast Short...")
     QUEUE_STORY_FILE.write_text(json.dumps(queue_story, indent=2))
     subprocess.run(
-        [VENV_PYTHON, str(BASE_DIR / "youtube_news_short.py"), "--story-file", str(QUEUE_STORY_FILE)],
+        [PYTHON_BIN, str(BASE_DIR / "youtube_news_short.py"), "--story-file", str(QUEUE_STORY_FILE)],
         cwd=str(BASE_DIR),
         check=True,
     )
@@ -376,6 +378,12 @@ def _select_next_story(queue: list[dict], seen: list, seen_titles: list, seen_ev
 
 
 def main() -> None:
+    once_mode = "--once" in sys.argv
+    is_ci = os.environ.get("GITHUB_ACTIONS") == "true"
+
+    if not is_ci and LOCAL_DISABLE_FILE.exists() and "--force" not in sys.argv:
+        return
+
     lock_fh = acquire_single_instance_lock()
     if lock_fh is None:
         # Another instance is already active; exit quietly so cron/timer stays silent.
@@ -386,7 +394,7 @@ def main() -> None:
             return
 
         log("=================================")
-        log("MATCHWIRE AUTO YOUTUBE STARTED")
+        log("MATCHWIRE AUTO YOUTUBE STARTED" + (" (ONCE)" if once_mode else ""))
         log("=================================")
 
         idle_announced = False
@@ -399,10 +407,15 @@ def main() -> None:
                 queue = fetch_youtube_queue()
             except Exception as exc:
                 log(f"⚠️ Could not read YouTube queue: {exc}")
+                if once_mode:
+                    return
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
             if not queue:
+                if once_mode:
+                    log("📭 Queue empty. Exiting single-pass run.")
+                    return
                 if not idle_announced:
                     log("📭 Queue empty. Waiting for fresh football news...")
                     idle_announced = True
@@ -424,10 +437,15 @@ def main() -> None:
                 story = _select_next_story(queue, seen, seen_titles, seen_events)
             except Exception as exc:
                 log(f"⚠️ Queue filtering/ACK error: {exc}")
+                if once_mode:
+                    return
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
             if story is None:
+                if once_mode:
+                    log("📭 No eligible main football news remaining. Exiting.")
+                    return
                 log("📭 No eligible main football news remaining; waiting for new stories...")
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
@@ -439,6 +457,8 @@ def main() -> None:
                 create_news_short(story)
             except Exception as exc:
                 log(f"❌ Video generation failed: {exc}")
+                if once_mode:
+                    raise
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
@@ -456,10 +476,14 @@ def main() -> None:
                 ):
                     start_upload_cooldown()
                     return
+                if once_mode:
+                    raise
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
             except Exception as exc:
                 log(f"❌ YouTube upload failed: {exc}")
+                if once_mode:
+                    raise
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 

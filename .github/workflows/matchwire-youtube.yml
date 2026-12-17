@@ -1,0 +1,76 @@
+name: Matchwire Auto YouTube
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: matchwire-youtube
+  cancel-in-progress: false
+
+jobs:
+  upload-shorts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install system dependencies (FFmpeg & Noto fonts)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-noto-core fonts-dejavu-core
+          sudo apt-get install -y -qq --no-install-recommends fonts-noto-extra || true
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir -r requirements-ci.txt
+
+      - name: Restore seen & cooldown state
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            youtube_seen.json
+            youtube_seen_titles.json
+            youtube_seen_events.json
+            .youtube_upload_cooldown.json
+          key: matchwire-state-${{ github.run_id }}
+          restore-keys: |
+            matchwire-state-
+
+      - name: Write runtime credentials
+        env:
+          YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}
+          YOUTUBE_QUEUE_TOKEN: ${{ secrets.YOUTUBE_QUEUE_TOKEN }}
+        run: |
+          printf '%s' "$YOUTUBE_TOKEN_JSON" > youtube_token.json
+          printf '%s' "$YOUTUBE_QUEUE_TOKEN" > .youtube_queue_token
+          [ -f youtube_seen.json ] || echo '[]' > youtube_seen.json
+          [ -f youtube_seen_titles.json ] || echo '[]' > youtube_seen_titles.json
+          [ -f youtube_seen_events.json ] || echo '[]' > youtube_seen_events.json
+
+      - name: Process queue and upload Shorts
+        run: python -u matchwire_auto_youtube.py --once
+
+      - name: Save seen & cooldown state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            youtube_seen.json
+            youtube_seen_titles.json
+            youtube_seen_events.json
+            .youtube_upload_cooldown.json
+          key: matchwire-state-${{ github.run_id }}
+
+      - name: Clean up sensitive runtime files
+        if: always()
+        run: rm -f youtube_token.json .youtube_queue_token matchwire_queue_story.json

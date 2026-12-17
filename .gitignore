@@ -53,6 +53,7 @@ youtube_seen_titles.json
 .youtube_upload_cooldown.json
 .youtube_upload_cooldown.backup.json
 .matchwire_youtube.lock
+.disable_local_uploader
 youtube_seen_events.json
 
 # Backup Google OAuth tokens
