@@ -13,7 +13,9 @@ EVENT_DEDUP_WINDOW_HOURS = 48
 # so upload quota is reserved for confirmed / main football news.
 RUMOUR_PHRASES = (
     "rumour",
+    "rumours",
     "rumor",
+    "rumors",
     "gossip",
     "transfer talk",
     "paper talk",

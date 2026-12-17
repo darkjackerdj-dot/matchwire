@@ -545,6 +545,64 @@ function isFreshYouTubeArticle(article, resetAfter) {
   return publishedAt >= resetAt;
 }
 
+async function getYouTubeAckedKeys(env) {
+  const data = await env.MATCHWIRE_KV.get("youtube_acked_keys");
+  if (!data) return [];
+  try {
+    return JSON.parse(data);
+  } catch {
+    return [];
+  }
+}
+
+async function saveYouTubeAckedKeys(env, keys) {
+  await env.MATCHWIRE_KV.put(
+    "youtube_acked_keys",
+    JSON.stringify(keys.slice(-500))
+  );
+}
+
+async function triggerGitHubYouTubeWorkflow(env, queueLen, addedCount) {
+  if (!env.GITHUB_WORKFLOW_TOKEN || queueLen <= 0) {
+    return;
+  }
+
+  const now = Date.now();
+  const lastRaw = await env.MATCHWIRE_KV.get("last_gh_dispatch_at");
+  const lastTs = lastRaw ? Number(lastRaw) : 0;
+  const minCooldownMs = addedCount > 0 ? 60 * 1000 : 5 * 60 * 1000;
+
+  if (Number.isFinite(lastTs) && now - lastTs < minCooldownMs) {
+    return;
+  }
+
+  try {
+    const resp = await fetch(
+      "https://api.github.com/repos/darkjackerdj-dot/matchwire/actions/workflows/matchwire-youtube.yml/dispatches",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.GITHUB_WORKFLOW_TOKEN}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "Matchwire-Worker/1.0",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ref: "main" }),
+      }
+    );
+
+    if (resp.ok) {
+      await env.MATCHWIRE_KV.put("last_gh_dispatch_at", String(now));
+      console.log(`Triggered GitHub Actions workflow (${queueLen} queued, ${addedCount} new).`);
+    } else {
+      const errText = await resp.text();
+      console.log(`GitHub dispatch failed: HTTP ${resp.status} ${errText}`);
+    }
+  } catch (error) {
+    console.log(`GitHub dispatch error: ${error}`);
+  }
+}
+
 async function addToYouTubeQueue(env, articles) {
   const resetAfter = await env.MATCHWIRE_KV.get("youtube_queue_reset_after");
 
@@ -558,10 +616,12 @@ async function addToYouTubeQueue(env, articles) {
   );
 
   const queue = await getYouTubeQueue(env);
+  const ackedKeys = new Set(await getYouTubeAckedKeys(env));
   const existing = new Set(queue.map((article) => article.key));
+  let addedCount = 0;
 
   for (const article of freshArticles) {
-    if (existing.has(article.key)) continue;
+    if (existing.has(article.key) || ackedKeys.has(article.key)) continue;
 
     queue.push({
       key: article.key,
@@ -574,13 +634,16 @@ async function addToYouTubeQueue(env, articles) {
     });
 
     existing.add(article.key);
+    addedCount++;
   }
 
   await saveYouTubeQueue(env, queue);
 
   console.log(
-    `YouTube queue: ${queue.length} stories stored; ${freshArticles.length} passed freshness filter`
+    `YouTube queue: ${queue.length} stories stored; ${freshArticles.length} passed freshness filter; ${addedCount} added`
   );
+
+  await triggerGitHubYouTubeWorkflow(env, queue.length, addedCount);
 }
 
 async function processNews(env) {
@@ -910,6 +973,12 @@ export default {
             );
 
             await saveYouTubeQueue(env, updated);
+
+            const acked = await getYouTubeAckedKeys(env);
+            if (!acked.includes(body.key)) {
+              acked.push(body.key);
+              await saveYouTubeAckedKeys(env, acked);
+            }
 
             return new Response(
               JSON.stringify({
