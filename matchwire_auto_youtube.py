@@ -46,7 +46,7 @@ LOCK_FILE = BASE_DIR / ".matchwire_youtube.lock"
 
 COOLDOWN_FILE = BASE_DIR / ".youtube_upload_cooldown.json"
 COOLDOWN_SECONDS = 24 * 60 * 60
-POLL_INTERVAL_SECONDS = 60
+POLL_INTERVAL_SECONDS = 20
 
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
