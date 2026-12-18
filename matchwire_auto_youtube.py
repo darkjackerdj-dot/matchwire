@@ -47,7 +47,6 @@ LOCK_FILE = BASE_DIR / ".matchwire_youtube.lock"
 LOCAL_DISABLE_FILE = BASE_DIR / ".disable_local_uploader"
 
 COOLDOWN_FILE = BASE_DIR / ".youtube_upload_cooldown.json"
-COOLDOWN_SECONDS = 24 * 60 * 60
 POLL_INTERVAL_SECONDS = 20
 
 SCOPES = [
@@ -74,40 +73,6 @@ def acquire_single_instance_lock():
     except BlockingIOError:
         lock_fh.close()
         return None
-
-
-def check_upload_cooldown() -> bool:
-    if not COOLDOWN_FILE.exists():
-        return False
-
-    try:
-        data = json.loads(COOLDOWN_FILE.read_text())
-        retry_at = float(data["retry_at"])
-    except Exception:
-        log(f"WARNING: Invalid cooldown marker ({COOLDOWN_FILE}); preserving it.")
-        return True
-
-    remaining = retry_at - time.time()
-    if remaining > 0:
-        hours = int(remaining // 3600)
-        minutes = int((remaining % 3600) // 60)
-        log(f"⏸️ Cooldown active ({hours}h {minutes}m remaining). Skipping.")
-        return True
-
-    COOLDOWN_FILE.unlink(missing_ok=True)
-    log("✅ Cooldown expired; resuming queue monitoring.")
-    return False
-
-
-def start_upload_cooldown() -> None:
-    data = {
-        "retry_at": time.time() + COOLDOWN_SECONDS,
-        "reason": "YouTube upload limit error",
-    }
-    tmp = COOLDOWN_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(COOLDOWN_FILE)
-    log("⏸️ Cooldown saved for 24 hours; queued story preserved.")
 
 
 def _load_json_list(path: Path, strict: bool = False) -> list:
@@ -390,8 +355,8 @@ def main() -> None:
         return
 
     try:
-        if check_upload_cooldown():
-            return
+        # Remove any legacy cooldown marker; no 24h lock is enforced.
+        COOLDOWN_FILE.unlink(missing_ok=True)
 
         log("=================================")
         log("MATCHWIRE AUTO YOUTUBE STARTED" + (" (ONCE)" if once_mode else ""))
@@ -400,9 +365,6 @@ def main() -> None:
         idle_announced = False
 
         while True:
-            if check_upload_cooldown():
-                return
-
             try:
                 queue = fetch_youtube_queue()
             except Exception as exc:
@@ -474,8 +436,9 @@ def main() -> None:
                     or "Video Uploads per day" in err_text
                     or "Quota exceeded for quota metric" in err_text
                 ):
-                    start_upload_cooldown()
-                    return
+                    log("⚠️ YouTube rejected upload (channel daily limit/quota). Will retry on next check without 24h lock.")
+                    if once_mode:
+                        return
                 if once_mode:
                     raise
                 time.sleep(POLL_INTERVAL_SECONDS)

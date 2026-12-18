@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-MAX_STORY_AGE_HOURS = 24
+MAX_STORY_AGE_HOURS = 12
 MIN_MAIN_NEWS_SCORE = 6
 EVENT_DEDUP_WINDOW_HOURS = 48
 
@@ -97,6 +97,8 @@ LOW_VALUE_PHRASES = (
     "everything you need to know",
     "all you need to know",
     "five things",
+    "10 things",
+    "things to look out for",
     "key questions",
     "questions answered",
     "what are the",

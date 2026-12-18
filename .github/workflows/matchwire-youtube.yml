@@ -34,14 +34,13 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements-ci.txt
 
-      - name: Restore seen & cooldown state
+      - name: Restore seen state
         uses: actions/cache/restore@v4
         with:
           path: |
             youtube_seen.json
             youtube_seen_titles.json
             youtube_seen_events.json
-            .youtube_upload_cooldown.json
           key: matchwire-state-${{ github.run_id }}
           restore-keys: |
             matchwire-state-
@@ -60,7 +59,7 @@ jobs:
       - name: Process queue and upload Shorts
         run: python -u matchwire_auto_youtube.py --once
 
-      - name: Save seen & cooldown state
+      - name: Save seen state
         if: always()
         uses: actions/cache/save@v4
         with:
@@ -68,7 +67,6 @@ jobs:
             youtube_seen.json
             youtube_seen_titles.json
             youtube_seen_events.json
-            .youtube_upload_cooldown.json
           key: matchwire-state-${{ github.run_id }}
 
       - name: Clean up sensitive runtime files
