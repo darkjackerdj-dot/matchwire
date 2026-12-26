@@ -213,43 +213,47 @@ function hashString(text) {
 }
 
 function extractImage(item) {
+  let found = null;
   // RSS media:content
   const mediaContent =
     item.match(/<media:content[^>]+url=["']([^"']+)["']/i);
 
   if (mediaContent) {
-    return mediaContent[1];
+    found = mediaContent[1];
   }
 
   // RSS media:thumbnail
-  const mediaThumbnail =
-    item.match(/<media:thumbnail[^>]+url=["']([^"']+)["']/i);
-
-  if (mediaThumbnail) {
-    return mediaThumbnail[1];
+  if (!found) {
+    const mediaThumbnail =
+      item.match(/<media:thumbnail[^>]+url=["']([^"']+)["']/i);
+    if (mediaThumbnail) {
+      found = mediaThumbnail[1];
+    }
   }
 
   // RSS enclosure image
-  const enclosure =
-    item.match(
-      /<enclosure[^>]+url=["']([^"']+)["'][^>]+type=["']image\/[^"']+["']/i
-    );
-
-  if (enclosure) {
-    return enclosure[1];
+  if (!found) {
+    const enclosure =
+      item.match(
+        /<enclosure[^>]+url=["']([^"']+)["'][^>]+type=["']image\/[^"']+["']/i
+      );
+    if (enclosure) {
+      found = enclosure[1];
+    }
   }
 
   // Some feeds put the image URL inside the description/content
-  const imageInContent =
-    item.match(
-      /<img[^>]+src=["']([^"']+)["']/i
-    );
-
-  if (imageInContent) {
-    return imageInContent[1];
+  if (!found) {
+    const imageInContent =
+      item.match(
+        /<img[^>]+src=["']([^"']+)["']/i
+      );
+    if (imageInContent) {
+      found = imageInContent[1];
+    }
   }
 
-  return null;
+  return found ? found.replace(/&amp;/g, "&").trim() : null;
 }
 
 async function fetchFeed(source) {
@@ -274,6 +278,9 @@ async function fetchFeed(source) {
     for (const item of items.slice(0, MAX_ARTICLES_PER_SOURCE)) {
       const title = extractTag(item, "title");
       const link = extractTag(item, "link");
+      const rawSummary =
+        extractTag(item, "description") || extractTag(item, "summary") || "";
+      const summary = rawSummary.replace(/\s+/g, " ").trim().slice(0, 240);
       const published =
         extractTag(item, "pubDate") ||
         extractTag(item, "published") ||
@@ -290,6 +297,7 @@ async function fetchFeed(source) {
       articles.push({
         title,
         link,
+        summary,
         published,
         source: source.name,
         rumour: isRumour(title),
@@ -355,20 +363,63 @@ async function telegram(env, method, body) {
   return response.json();
 }
 
-function escapeMarkdown(text) {
-  return text.replace(/([_*[\]()~`>#+\-=|{}.!])/g, "\\$1");
+function escapeHtml(text) {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function classifyArticleHeader(article) {
+  const txt = `${article.title || ""} ${article.summary || ""}`.toLowerCase();
+  if (article.rumour) return "🗣️ MATCHWIRE  •  TRANSFER RUMOUR";
+  if (/\b(transfer|sign|signing|deal|bid|fee|contract|loan|release clause|agreed)\b/.test(txt)) {
+    return "🚨 MATCHWIRE  •  TRANSFER DESK";
+  }
+  if (/\b(injury|injured|ruled out|surgery|fitness|return|miss)\b/.test(txt)) {
+    return "🏥 MATCHWIRE  •  SQUAD & INJURY";
+  }
+  if (/\b(sack|sacked|manager|boss|coach|appointed|resign)\b/.test(txt)) {
+    return "📋 MATCHWIRE  •  MANAGER DESK";
+  }
+  if (/\b(vs|beat|wins|win|draw|defeat|goals?|hat-trick|champions league|premier league|la liga)\b/.test(txt)) {
+    return "⚽ MATCHWIRE  •  BIG MATCH DESK";
+  }
+  return "🔥 MATCHWIRE  •  FOOTBALL DESK";
+}
+
+function buildTelegramSummary(article) {
+  const raw = String(article.summary || "").trim();
+  if (!raw || raw.length < 28) return "";
+  const titleLow = String(article.title || "").trim().toLowerCase();
+  if (raw.toLowerCase() === titleLow) return "";
+  let clean = raw;
+  if (clean.length > 195) {
+    clean = clean.slice(0, 192).replace(/\s+\S*$/, "") + "...";
+  }
+  return clean;
 }
 
 async function sendArticle(env, chatId, article) {
-  const header = article.rumour
-    ? "⚠️ *MATCHWIRE — RUMOUR*"
-    : "⚽ *MATCHWIRE FOOTBALL UPDATE*";
+  const header = classifyArticleHeader(article);
+  const summaryLine = buildTelegramSummary(article);
+  const safeUrl = escapeHtml(article.link);
 
-  const caption =
-    `${header}\n\n` +
-    `📰 *${escapeMarkdown(article.title)}*\n\n` +
-    `🌐 Source: ${escapeMarkdown(article.source)}\n\n` +
-    `🔗 [READ FULL STORY](${article.link})`;
+  const lines = [
+    `<b>${escapeHtml(header)}</b>`,
+    "",
+    `📰 <b>${escapeHtml(article.title)}</b>`,
+  ];
+  if (summaryLine) {
+    lines.push("", `💬 <i>${escapeHtml(summaryLine)}</i>`);
+  }
+  lines.push(
+    "",
+    `📡 Source: <b>${escapeHtml(article.source)}</b>  |  📺 <a href="https://www.youtube.com/@matchwirenews-m1z">YouTube Shorts</a>`,
+    `🔗 <a href="${safeUrl}">Read Full Story →</a>`
+  );
+  const caption = lines.join("\n");
 
   // Use the article thumbnail when the RSS feed provides one
   if (article.image) {
@@ -377,7 +428,7 @@ async function sendArticle(env, chatId, article) {
         chat_id: chatId,
         photo: article.image,
         caption,
-        parse_mode: "Markdown",
+        parse_mode: "HTML",
       });
 
       if (photoResult.ok) {
@@ -394,11 +445,11 @@ async function sendArticle(env, chatId, article) {
     }
   }
 
-  // Fallback: send the normal text message
+  // Fallback: send the normal formatted message
   return telegram(env, "sendMessage", {
     chat_id: chatId,
     text: caption,
-    parse_mode: "Markdown",
+    parse_mode: "HTML",
     disable_web_page_preview: false,
   });
 }

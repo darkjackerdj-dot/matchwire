@@ -19,6 +19,7 @@ from news_filter import (
     MAJOR_CLUBS,
     MAJOR_FIGURES,
 )
+from media_assets import resolve_story_assets, download_crest, espn_crest_url
 
 # ==========================================
 # MATCHWIRE — STUDIO BROADCAST v4 (STORYTELLER)
@@ -521,14 +522,18 @@ def _download_images(urls: list[str], referer: str, accent: tuple[int, int, int]
     saved: list[Path] = []
     for idx, url in enumerate(urls[:5]):
         try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": BROWSER_HEADERS["User-Agent"],
-                    "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
-                    "Referer": referer,
-                },
-            )
+            is_wiki_or_cdn = any(h in url.lower() for h in ("wikimedia.org", "wikipedia.org", "espncdn.com"))
+            headers = {
+                "User-Agent": (
+                    "MatchwireFootballBot/1.0 (https://github.com/darkjackerdj-dot/matchwire)"
+                    if is_wiki_or_cdn
+                    else BROWSER_HEADERS["User-Agent"]
+                ),
+                "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
+            }
+            if referer and not is_wiki_or_cdn:
+                headers["Referer"] = referer
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=12) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if ctype and not ctype.startswith("image/"):
@@ -599,6 +604,13 @@ def enrich_article(article: dict) -> dict:
 
     classification = classify_story(title, " ".join(paragraphs[:2]) or existing_summary)
     enriched["classification"] = classification
+
+    story_assets = resolve_story_assets(title, " ".join(paragraphs[:2]) or existing_summary)
+    enriched["_story_assets"] = story_assets
+    portrait_url = story_assets.get("portrait_url")
+    if portrait_url and portrait_url not in candidate_urls:
+        insert_at = 1 if candidate_urls else 0
+        candidate_urls.insert(insert_at, portrait_url)
 
     story_plan = build_story_beats(enriched)
     enriched.update(story_plan)
@@ -968,6 +980,52 @@ def _build_cinema_frame_hud(accent: tuple[int, int, int], right_tag: str, source
     return frame
 
 
+def _paste_crest_medallion(
+    canvas: Image.Image,
+    crest_img: Image.Image,
+    x: int,
+    y: int,
+    box_size: int,
+    accent: tuple[int, int, int],
+    club_label: str = "",
+) -> None:
+    """Paste a classic circular obsidian glass medallion holding the club crest cleanly."""
+    pad = max(12, box_size // 7)
+    crest = ImageOps.contain(crest_img, (box_size - pad * 2, box_size - pad * 2), method=Image.Resampling.LANCZOS)
+
+    glow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((x - 10, y - 10, x + box_size + 10, y + box_size + 10), fill=(*accent, 52))
+    glow = glow.filter(ImageFilter.GaussianBlur(14))
+    canvas.alpha_composite(glow)
+
+    dc = ImageDraw.Draw(canvas)
+    dc.ellipse((x, y, x + box_size, y + box_size), fill=(10, 15, 24, 232), outline=(255, 255, 255, 68), width=2)
+    dc.arc((x + 2, y + 2, x + box_size - 2, y + box_size - 2), start=210, end=340, fill=(*accent, 235), width=2)
+
+    cx = x + (box_size - crest.width) // 2
+    cy = y + (box_size - crest.height) // 2
+    canvas.alpha_composite(crest, (cx, cy))
+
+    if club_label:
+        lbl_font = load_font("condensed", 17)
+        txt = club_label.upper()[:16]
+        tb = dc.textbbox((0, 0), txt, font=lbl_font)
+        tw = tb[2] - tb[0]
+        pw = max(box_size - 8, tw + 20)
+        px0 = x + (box_size - pw) // 2
+        py0 = y + box_size - 12
+        dc.rounded_rectangle((px0, py0, px0 + pw, py0 + 26), radius=5, fill=(7, 11, 17, 240), outline=(*accent, 210), width=1)
+        dc.text((x + (box_size - tw) // 2, py0 + 4), txt, font=lbl_font, fill=(240, 244, 249, 255))
+
+
+def _paste_crest_watermark(canvas: Image.Image, crest_img: Image.Image, x: int, y: int, size: int, alpha: int = 20) -> None:
+    wm = ImageOps.contain(crest_img, (size, size), method=Image.Resampling.LANCZOS).convert("RGBA")
+    r, g, b, a = wm.split()
+    a = a.point(lambda p: (p * alpha) // 255)
+    wm.putalpha(a)
+    canvas.alpha_composite(wm, (x, y))
+
+
 def create_beat_huds(article: dict) -> list[dict]:
     cls = article["classification"]
     accent = cls["accent"]
@@ -975,6 +1033,15 @@ def create_beat_huds(article: dict) -> list[dict]:
     title = clean_text(article["title"])
     source = clean_text(article["source"]).upper()
     beats = article["beats"]
+    story_assets = article.get("_story_assets") or {}
+    crest_path_str = story_assets.get("crest_path")
+    club_name = story_assets.get("club_name") or ""
+    crest_img = None
+    if crest_path_str and Path(crest_path_str).exists():
+        try:
+            crest_img = Image.open(crest_path_str).convert("RGBA")
+        except Exception:
+            crest_img = None
 
     huds = []
     for idx, beat in enumerate(beats):
@@ -1006,6 +1073,18 @@ def create_beat_huds(article: dict) -> list[dict]:
             text_h = len(h_lines) * h_step
             headline_y = max(920, min(1090, 1340 - text_h))
 
+            if crest_img is not None:
+                _paste_crest_medallion(
+                    card,
+                    crest_img,
+                    x=822,
+                    y=max(735, headline_y - 168),
+                    box_size=122,
+                    accent=accent,
+                    club_label=club_name,
+                )
+                dc = ImageDraw.Draw(card)
+
             # Sleek 56x4 editorial accent rule + tracked uppercase kicker
             dc.rectangle((56, headline_y - 58, 116, headline_y - 54), fill=(*accent, 255))
             kicker_font = load_font("condensed", 23)
@@ -1035,6 +1114,8 @@ def create_beat_huds(article: dict) -> list[dict]:
             step = beat["step"]
             total_steps = beat["total_steps"]
             frame_img = _build_cinema_frame_hud(accent, f"PART 0{step} / 0{total_steps}", source)
+            if crest_img is not None:
+                _paste_crest_medallion(frame_img, crest_img, x=846, y=236, box_size=84, accent=accent)
             frame_path = Path(f"matchwire_hud_{idx}_frame.png")
             frame_img.save(frame_path)
 
@@ -1051,6 +1132,10 @@ def create_beat_huds(article: dict) -> list[dict]:
             # Classic obsidian glass panel with 1px platinum hairline + 4px top editorial accent bar
             dc.rounded_rectangle((48, card_top, 948, card_bottom), radius=14, fill=(10, 15, 24, 230), outline=(255, 255, 255, 36), width=1)
             dc.rectangle((48, card_top, 948, card_top + 4), fill=(*accent, 245))
+
+            if crest_img is not None:
+                _paste_crest_watermark(card, crest_img, x=710, y=card_top + 125, size=200, alpha=20)
+                dc = ImageDraw.Draw(card)
 
             # Tracked kicker row: "01  •  THE DEAL"
             kicker_font = load_font("condensed", 23)
@@ -1223,6 +1308,24 @@ def create_video(visuals: list[dict], huds: list[dict], accent: tuple[int, int, 
             ]
             scene_labels.append(f"sc_{i}")
 
+        elif hud["kind"] == "match_panel":
+            bg_i = idx_cursor
+            frm_i = idx_cursor + 1
+            crd_i = idx_cursor + 2
+            idx_cursor += 3
+
+            inputs += [
+                "-i", str(vis["bg"]),
+                "-loop", "1", "-framerate", str(FPS), "-t", str(dur), "-i", str(hud["frame"]),
+                "-loop", "1", "-framerate", str(FPS), "-t", str(dur), "-i", str(hud["card"]),
+            ]
+            filters += [
+                f"[{bg_i}:v]scale=810:1440,zoompan=z='min(zoom+0.0003,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg_{i}]",
+                f"[bg_{i}][{frm_i}:v]overlay=0:0:shortest=1[fr_{i}]",
+                f"[fr_{i}][{crd_i}:v]overlay=x=0:y='if(lt(t,0.38),85*pow(1-t/0.38,3),0)':shortest=1,fps={FPS},settb=1/{FPS},format=yuv420p[sc_{i}]",
+            ]
+            scene_labels.append(f"sc_{i}")
+
         else:
             bg_i = idx_cursor
             out_i = idx_cursor + 1
@@ -1333,10 +1436,362 @@ def create_video(visuals: list[dict], huds: list[dict], accent: tuple[int, int, 
     return total_dur
 
 
+def _load_team_crest(team: dict, out_path: Path) -> Image.Image | None:
+    url = team.get("logo") or (espn_crest_url(team["id"]) if team.get("id") else "")
+    if not url:
+        return None
+    p = download_crest(url, out_path)
+    if p and p.exists():
+        try:
+            return Image.open(p).convert("RGBA")
+        except Exception:
+            return None
+    return None
+
+
+def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], list[dict], tuple[int, int, int]]:
+    """Build 433 / OneFootball style 4-beat match recap Shorts package."""
+    accent = (16, 185, 129)
+    home = match["home"]
+    away = match["away"]
+    league = str(match.get("league", "FOOTBALL")).upper()
+    home_crest = _load_team_crest(home, Path("matchwire_home_crest.png"))
+    away_crest = _load_team_crest(away, Path("matchwire_away_crest.png"))
+
+    stats = match.get("stats") or []
+    motm = match.get("motm") or {}
+    underrated = match.get("underrated") or {}
+    top_ratings = match.get("top_ratings") or []
+
+    # 1. Spoken script beats
+    if home["score"] > away["score"]:
+        res_line = f"Full time in the {match.get('league', 'league')}! {home['short']} defeat {away['short']} {home['score']} to {away['score']}."
+    elif away["score"] > home["score"]:
+        res_line = f"Full time in the {match.get('league', 'league')}! {away['short']} beat {home['short']} {away['score']} to {home['score']}."
+    else:
+        res_line = f"Full time in the {match.get('league', 'league')}! {home['short']} and {away['short']} share the points in a {home['score']} to {away['score']} draw."
+
+    stat_speech_parts = []
+    for row in stats[:3]:
+        if "Possession" in row["label"]:
+            dom = home["short"] if row["h_num"] >= row["a_num"] else away["short"]
+            pct = row["home"] if row["h_num"] >= row["a_num"] else row["away"]
+            stat_speech_parts.append(f"{dom} dominated with {pct} possession")
+        elif "Total Shots" in row["label"]:
+            stat_speech_parts.append(f"firing {row['home']} shots versus {row['away']}")
+        elif "Shots on Target" in row["label"]:
+            stat_speech_parts.append(f"and {row['home']} to {row['away']} on target")
+    stats_speech = (". ".join(stat_speech_parts) + ".") if stat_speech_parts else f"{home['short']} versus {away['short']} delivered an intense tactical battle."
+
+    if motm and underrated:
+        stars_speech = (
+            f"{motm['name']} wins Man of the Match with a {motm['rating']:.1f} rating, "
+            f"while {underrated['name']} is our Underrated Star at {underrated['rating']:.1f}."
+        )
+    elif motm:
+        stars_speech = f"{motm['name']} takes Man of the Match with an impressive {motm['rating']:.1f} rating."
+    else:
+        stars_speech = f"Key performances decided the clash between {home['short']} and {away['short']}."
+
+    outro_speech = f"Who was your Man of the Match? Drop your ratings below and follow Matchwire!"
+    beats = [
+        {"kind": "hook", "speech": _clean_for_speech(res_line)},
+        {"kind": "story", "speech": _clean_for_speech(stats_speech)},
+        {"kind": "story", "speech": _clean_for_speech(stars_speech)},
+        {"kind": "outro", "speech": _clean_for_speech(outro_speech)},
+    ]
+
+    # 2. Deep studio backdrop images per beat
+    visuals = []
+    for i in range(4):
+        bg = Image.new("RGB", (540, 960), (7, 11, 17))
+        glow = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        gd.ellipse((-90, 60 + i * 35, 310, 460 + i * 35), fill=(16, 185, 129, 36))
+        gd.ellipse((250, 280 - i * 25, 630, 660 - i * 25), fill=(56, 189, 248, 30))
+        glow = glow.filter(ImageFilter.GaussianBlur(55))
+        bg = Image.alpha_composite(bg.convert("RGBA"), glow).convert("RGB")
+        bg_path = Path(f"matchwire_match_bg_{i}.jpg")
+        bg.save(bg_path, "JPEG", quality=92)
+        visuals.append({"bg": bg_path})
+
+    # 3. Build 4 crisp HUD beats inside safe zones (x: 48..948, y: 132..1495)
+    huds: list[dict] = []
+
+    # --- BEAT 0: SCOREBOARD HERO ---
+    frm0 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    _draw_masthead(ImageDraw.Draw(frm0), f"{league} • FULL TIME", accent)
+    frm0_path = Path("matchwire_hud_0_frame.png")
+    frm0.save(frm0_path)
+
+    crd0 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d0 = ImageDraw.Draw(crd0)
+    # Main Scoreboard Box
+    d0.rounded_rectangle((48, 228, 948, 1345), radius=18, fill=(10, 15, 24, 236), outline=(255, 255, 255, 42), width=1)
+    d0.rectangle((48, 228, 948, 234), fill=(*accent, 255))
+
+    pill_f = load_font("condensed", 24)
+    _draw_tracked_text(d0, (86, 266), f"FULL TIME  •  {league}", pill_f, (*accent, 255), tracking=2)
+    if match.get("venue"):
+        vf = load_font("medium", 21)
+        vtxt = str(match["venue"])[:38]
+        vb = d0.textbbox((0, 0), vtxt, font=vf)
+        d0.text((912 - (vb[2] - vb[0]), 268), vtxt, font=vf, fill=(155, 170, 188, 255))
+    d0.line((84, 316, 912, 316), fill=(255, 255, 255, 26), width=1)
+
+    # Home & Away Crests + Names + Giant Score
+    crest_size = 186
+    if home_crest:
+        hc = ImageOps.contain(home_crest, (crest_size, crest_size), method=Image.Resampling.LANCZOS)
+        crd0.alpha_composite(hc, (195 - hc.width // 2, 465 - hc.height // 2))
+    if away_crest:
+        ac = ImageOps.contain(away_crest, (crest_size, crest_size), method=Image.Resampling.LANCZOS)
+        crd0.alpha_composite(ac, (801 - ac.width // 2, 465 - ac.height // 2))
+
+    d0 = ImageDraw.Draw(crd0)
+    sc_txt = f"{home['score']}  -  {away['score']}"
+    sc_f = load_font("black", 108)
+    sb = d0.textbbox((0, 0), sc_txt, font=sc_f)
+    d0.text((498 - (sb[2] - sb[0]) // 2, 408), sc_txt, font=sc_f, fill=(248, 250, 252, 255))
+
+    tn_f = load_font("bold", 34)
+    for tname, cx in ((home["short"], 195), (away["short"], 801)):
+        short_n = tname if len(tname) <= 14 else tname[:13] + "."
+        tb = d0.textbbox((0, 0), short_n, font=tn_f)
+        d0.text((cx - (tb[2] - tb[0]) // 2, 588), short_n, font=tn_f, fill=(244, 247, 251, 255))
+
+    d0.line((84, 668, 912, 668), fill=(255, 255, 255, 26), width=1)
+    _draw_tracked_text(d0, (84, 694), "GOAL SCORERS", load_font("condensed", 22), (*accent, 255), tracking=2)
+
+    gf = load_font("medium", 26)
+    h_goals = match.get("home_goals") or ["No goals"]
+    a_goals = match.get("away_goals") or ["No goals"]
+    gy = 744
+    for g in h_goals[:5]:
+        d0.text((84, gy), g[:26], font=gf, fill=(215, 224, 236, 255))
+        gy += 42
+    gy = 744
+    for g in a_goals[:5]:
+        txt = g[:26]
+        gb = d0.textbbox((0, 0), txt, font=gf)
+        d0.text((912 - (gb[2] - gb[0]), gy), txt, font=gf, fill=(215, 224, 236, 255))
+        gy += 42
+
+    # Key spotlight preview at bottom of Beat 0 card
+    if motm:
+        d0.rounded_rectangle((84, 1020, 912, 1210), radius=12, fill=(17, 24, 36, 235), outline=(245, 158, 11, 140), width=1)
+        _draw_tracked_text(d0, (112, 1044), "PLAYER OF THE MATCH", load_font("condensed", 22), (245, 158, 11, 255), tracking=2)
+        d0.text((112, 1086), f"{motm['name']}  ({motm['team_abbr']})", font=load_font("bold", 34), fill=(246, 248, 251, 255))
+        d0.text((112, 1140), motm.get("highlights") or motm.get("pos", "MVP"), font=load_font("medium", 24), fill=(245, 158, 11, 255))
+        d0.rounded_rectangle((776, 1068, 886, 1146), radius=12, fill=(245, 158, 11, 255))
+        rt = f"{motm['rating']:.1f}"
+        rf = load_font("black", 40)
+        rb = d0.textbbox((0, 0), rt, font=rf)
+        d0.text((831 - (rb[2] - rb[0]) // 2, 1084), rt, font=rf, fill=(7, 11, 17, 255))
+
+    # Studio lower third bar
+    bar_y0, bar_y1 = 1396, 1456
+    d0.rectangle((48, bar_y0, 948, bar_y1), fill=(15, 22, 34, 240))
+    d0.rectangle((48, bar_y0, 236, bar_y1), fill=(*accent, 255))
+    d0.text((70, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
+    d0.text((258, bar_y0 + 17), "433 / ONEFOOTBALL STYLE MATCH CENTRE", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+
+    crd0_path = Path("matchwire_hud_0_card.png")
+    crd0.save(crd0_path)
+    huds.append({"kind": "match_panel", "frame": frm0_path, "card": crd0_path})
+
+    # --- BEAT 1: 433 MATCH STATS COMPARISON ---
+    frm1 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    _draw_masthead(ImageDraw.Draw(frm1), "PART 02 / 04", accent)
+    frm1_path = Path("matchwire_hud_1_frame.png")
+    frm1.save(frm1_path)
+
+    crd1 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d1 = ImageDraw.Draw(crd1)
+    # Compact Header Bar
+    d1.rounded_rectangle((48, 224, 948, 376), radius=14, fill=(10, 15, 24, 235), outline=(255, 255, 255, 38), width=1)
+    d1.rectangle((48, 224, 948, 229), fill=(*accent, 255))
+    if home_crest:
+        hc2 = ImageOps.contain(home_crest, (78, 78), method=Image.Resampling.LANCZOS)
+        crd1.alpha_composite(hc2, (118 - hc2.width // 2, 300 - hc2.height // 2))
+    if away_crest:
+        ac2 = ImageOps.contain(away_crest, (78, 78), method=Image.Resampling.LANCZOS)
+        crd1.alpha_composite(ac2, (878 - ac2.width // 2, 300 - ac2.height // 2))
+    d1 = ImageDraw.Draw(crd1)
+    h_txt = f"{home['abbr']}   {home['score']} - {away['score']}   {away['abbr']}"
+    hf = load_font("black", 46)
+    hb = d1.textbbox((0, 0), h_txt, font=hf)
+    d1.text((498 - (hb[2] - hb[0]) // 2, 272), h_txt, font=hf, fill=(246, 248, 251, 255))
+
+    # Main 433 Stats Panel
+    d1.rounded_rectangle((48, 404, 948, 1340), radius=16, fill=(10, 15, 24, 235), outline=(255, 255, 255, 38), width=1)
+    _draw_tracked_text(d1, (86, 444), "TEAM MATCH STATISTICS", load_font("condensed", 25), (*accent, 255), tracking=2)
+    d1.line((86, 492, 910, 492), fill=(255, 255, 255, 24), width=1)
+
+    sf_num = load_font("black", 34)
+    sf_lbl = load_font("semibold", 27)
+    row_y = 532
+    for row in stats[:5]:
+        d1.text((86, row_y), str(row["home"]), font=sf_num, fill=(246, 248, 251, 255))
+        ab = d1.textbbox((0, 0), str(row["away"]), font=sf_num)
+        d1.text((910 - (ab[2] - ab[0]), row_y), str(row["away"]), font=sf_num, fill=(246, 248, 251, 255))
+        lb = d1.textbbox((0, 0), row["label"], font=sf_lbl)
+        d1.text((498 - (lb[2] - lb[0]) // 2, row_y + 4), row["label"], font=sf_lbl, fill=(182, 196, 212, 255))
+
+        bx0, bx1, by = 86, 910, row_y + 58
+        bw = bx1 - bx0
+        tot = max(row["h_num"] + row["a_num"], 1.0)
+        hw = int(bw * (row["h_num"] / tot))
+        hw = max(24, min(bw - 24, hw))
+        d1.rounded_rectangle((bx0, by, bx1, by + 16), radius=8, fill=(24, 34, 48, 255))
+        d1.rounded_rectangle((bx0, by, bx0 + hw - 3, by + 16), radius=8, fill=(16, 185, 129, 255))
+        d1.rounded_rectangle((bx0 + hw + 3, by, bx1, by + 16), radius=8, fill=(56, 189, 248, 255))
+        row_y += 148
+
+    bar_y0, bar_y1 = 1396, 1456
+    d1.rectangle((48, bar_y0, 948, bar_y1), fill=(15, 22, 34, 240))
+    d1.rectangle((48, bar_y0, 236, bar_y1), fill=(*accent, 255))
+    d1.text((70, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
+    d1.text((258, bar_y0 + 17), f"BY THE NUMBERS  |  {league}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+
+    crd1_path = Path("matchwire_hud_1_card.png")
+    crd1.save(crd1_path)
+    huds.append({"kind": "match_panel", "frame": frm1_path, "card": crd1_path})
+
+    # --- BEAT 2: MOTM + UNDERRATED STAR + TOP PLAYER RATINGS ---
+    frm2 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    _draw_masthead(ImageDraw.Draw(frm2), "PART 03 / 04", accent)
+    frm2_path = Path("matchwire_hud_2_frame.png")
+    frm2.save(frm2_path)
+
+    crd2 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d2 = ImageDraw.Draw(crd2)
+
+    # Card A: Man of the Match (Gold)
+    d2.rounded_rectangle((48, 224, 948, 494), radius=16, fill=(10, 15, 24, 238), outline=(245, 158, 11, 165), width=2)
+    d2.rectangle((48, 224, 948, 230), fill=(245, 158, 11, 255))
+    _draw_tracked_text(d2, (84, 256), "MAN OF THE MATCH", load_font("condensed", 24), (245, 158, 11, 255), tracking=2)
+    if motm:
+        d2.text((84, 306), motm["name"][:24], font=load_font("black", 42), fill=(246, 248, 251, 255))
+        d2.text((84, 372), f"{motm['team_name']}  •  {motm.get('pos') or 'STAR'}  •  {motm.get('highlights') or 'Top Performer'}", font=load_font("medium", 26), fill=(195, 208, 222, 255))
+        d2.rounded_rectangle((766, 292, 906, 396), radius=14, fill=(245, 158, 11, 255))
+        rt = f"{motm['rating']:.1f}"
+        rf = load_font("black", 50)
+        rb = d2.textbbox((0, 0), rt, font=rf)
+        d2.text((836 - (rb[2] - rb[0]) // 2, 314), rt, font=rf, fill=(7, 11, 17, 255))
+
+    # Card B: Underrated Star (Emerald)
+    d2.rounded_rectangle((48, 522, 948, 792), radius=16, fill=(10, 15, 24, 238), outline=(16, 185, 129, 165), width=2)
+    d2.rectangle((48, 522, 948, 528), fill=(16, 185, 129, 255))
+    _draw_tracked_text(d2, (84, 554), "UNDERRATED STAR", load_font("condensed", 24), (16, 185, 129, 255), tracking=2)
+    if underrated:
+        d2.text((84, 604), underrated["name"][:24], font=load_font("black", 42), fill=(246, 248, 251, 255))
+        d2.text((84, 670), f"{underrated['team_name']}  •  {underrated.get('pos') or 'KEY'}  •  {underrated.get('highlights') or 'Unsung Hero'}", font=load_font("medium", 26), fill=(195, 208, 222, 255))
+        d2.rounded_rectangle((766, 590, 906, 694), radius=14, fill=(16, 185, 129, 255))
+        rt = f"{underrated['rating']:.1f}"
+        rf = load_font("black", 50)
+        rb = d2.textbbox((0, 0), rt, font=rf)
+        d2.text((836 - (rb[2] - rb[0]) // 2, 612), rt, font=rf, fill=(7, 11, 17, 255))
+
+    # Card C: Top Player Ratings List
+    d2.rounded_rectangle((48, 822, 948, 1345), radius=16, fill=(10, 15, 24, 235), outline=(255, 255, 255, 38), width=1)
+    _draw_tracked_text(d2, (84, 856), "TOP PLAYER RATINGS", load_font("condensed", 24), (*accent, 255), tracking=2)
+    d2.line((84, 902, 910, 902), fill=(255, 255, 255, 24), width=1)
+
+    py = 930
+    for idx_r, pr in enumerate(top_ratings[:4]):
+        d2.rounded_rectangle((84, py, 910, py + 84), radius=10, fill=(17, 24, 36, 230), outline=(255, 255, 255, 24), width=1)
+        pill_col = (245, 158, 11, 255) if idx_r == 0 else (16, 185, 129, 255)
+        d2.rounded_rectangle((102, py + 15, 194, py + 69), radius=8, fill=pill_col)
+        rt = f"{pr['rating']:.1f}"
+        rf = load_font("black", 28)
+        rb = d2.textbbox((0, 0), rt, font=rf)
+        d2.text((148 - (rb[2] - rb[0]) // 2, py + 24), rt, font=rf, fill=(7, 11, 17, 255))
+
+        d2.text((220, py + 12), f"{pr['name'][:22]}  ({pr['team_abbr']})", font=load_font("bold", 27), fill=(244, 247, 251, 255))
+        d2.text((220, py + 48), f"{pr.get('pos', '')}  •  {pr.get('highlights') or 'Solid display'}", font=load_font("medium", 21), fill=(158, 174, 194, 255))
+        py += 100
+
+    bar_y0, bar_y1 = 1396, 1456
+    d2.rectangle((48, bar_y0, 948, bar_y1), fill=(15, 22, 34, 240))
+    d2.rectangle((48, bar_y0, 236, bar_y1), fill=(*accent, 255))
+    d2.text((70, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
+    d2.text((258, bar_y0 + 17), "MATCHWIRE PLAYER RATINGS", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+
+    crd2_path = Path("matchwire_hud_2_card.png")
+    crd2.save(crd2_path)
+    huds.append({"kind": "match_panel", "frame": frm2_path, "card": crd2_path})
+
+    # --- BEAT 3: OFFICIAL OUTRO ---
+    hud3 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d3 = ImageDraw.Draw(hud3)
+    d3.rectangle((0, 0, WIDTH, 5), fill=(255, 255, 255, 38))
+    center_x = 500
+    if LOGO_PATH.exists():
+        logo_size = 470
+        logo_img = Image.open(LOGO_PATH).convert("RGBA").resize((logo_size, logo_size), Image.Resampling.LANCZOS)
+        badge_glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        ImageDraw.Draw(badge_glow).ellipse((center_x - 245, 210, center_x + 245, 700), fill=(*accent, 52))
+        badge_glow = badge_glow.filter(ImageFilter.GaussianBlur(60))
+        hud3 = Image.alpha_composite(hud3, badge_glow)
+        hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 220))
+        d3 = ImageDraw.Draw(hud3)
+        outro_top = 760
+    else:
+        outro_top = 740
+
+    d3.rounded_rectangle((72, outro_top, 928, outro_top + 500), radius=14, fill=(10, 15, 24, 232), outline=(255, 255, 255, 36), width=1)
+    d3.rectangle((72, outro_top, 928, outro_top + 4), fill=(*accent, 245))
+    k_font = load_font("condensed", 23)
+    k_txt = "JOIN THE DEBATE"
+    kw = sum((d3.textbbox((0, 0), c, font=k_font)[2] - d3.textbbox((0, 0), c, font=k_font)[0]) + 4 for c in k_txt) - 4
+    _draw_tracked_text(d3, (center_x - kw // 2, outro_top + 46), k_txt, k_font, (*accent, 255), tracking=4)
+
+    q_font, q_lines, q_step = _fit_text_block(d3, "Who was your real Man of the Match?", "black", (38, 34, 30), 760, 2)
+    qy = outro_top + 102
+    for ql in q_lines:
+        qb = d3.textbbox((0, 0), ql, font=q_font)
+        d3.text((center_x - (qb[2] - qb[0]) // 2, qy), ql, font=q_font, fill=(246, 248, 251, 255))
+        qy += q_step
+
+    d3.line((132, outro_top + 230, 868, outro_top + 230), fill=(255, 255, 255, 30), width=1)
+    for txt, y_off, fnt, col in (
+        ("Follow @matchwirenews", 268, load_font("bold", 38), (246, 248, 251, 255)),
+        ("Full 433 match stats card on Telegram @matchwirenews", 342, load_font("medium", 24), (178, 192, 208, 255)),
+        ("Subscribe for daily football updates", 408, load_font("semibold", 28), (*accent, 255)),
+    ):
+        bb = d3.textbbox((0, 0), txt, font=fnt)
+        d3.text((center_x - (bb[2] - bb[0]) // 2, outro_top + y_off), txt, font=fnt, fill=col)
+
+    outro_path = Path("matchwire_hud_3_outro.png")
+    hud3.save(outro_path)
+    huds.append({"kind": "outro", "outro": outro_path})
+
+    return beats, visuals, huds, accent
+
+
 def main():
     print("=================================")
-    print("MATCHWIRE STUDIO BROADCAST v4")
+    print("MATCHWIRE STUDIO BROADCAST v5")
     print("=================================")
+
+    if "--match-file" in sys.argv:
+        idx = sys.argv.index("--match-file")
+        if idx + 1 >= len(sys.argv):
+            raise RuntimeError("Missing match file path")
+        match_file = Path(sys.argv[idx + 1])
+        match = json.loads(match_file.read_text())
+        beats, visuals, huds, accent = _build_match_recap_package(match)
+        home = match["home"]
+        away = match["away"]
+        print(f"⚽ Match Recap: {home['short']} {home['score']}-{away['score']} {away['short']} ({match.get('league', 'Football')})")
+        voiceover = generate_voiceover(beats)
+        if voiceover:
+            print(f"🎙️ Sports anchor voiceover ready ({sum(voiceover['durations']):.1f}s across {len(beats)} beats)")
+        print(f"🎬 Rendering 433-Style Match Recap Short (1080x1920 @ {FPS}fps)...")
+        total_dur = create_video(visuals, huds, accent, voiceover)
+        print(f"✅ Matchwire Short ready: {OUTPUT} ({total_dur:.1f}s)")
+        return
 
     if "--story-file" in sys.argv:
         idx = sys.argv.index("--story-file")

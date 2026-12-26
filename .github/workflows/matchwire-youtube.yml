@@ -41,6 +41,7 @@ jobs:
             youtube_seen.json
             youtube_seen_titles.json
             youtube_seen_events.json
+            match_seen.json
           key: matchwire-state-${{ github.run_id }}
           restore-keys: |
             matchwire-state-
@@ -55,8 +56,11 @@ jobs:
           [ -f youtube_seen.json ] || echo '[]' > youtube_seen.json
           [ -f youtube_seen_titles.json ] || echo '[]' > youtube_seen_titles.json
           [ -f youtube_seen_events.json ] || echo '[]' > youtube_seen_events.json
+          [ -f match_seen.json ] || echo '[]' > match_seen.json
 
       - name: Process queue and upload Shorts
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: python -u matchwire_auto_youtube.py --once
 
       - name: Save seen state
@@ -67,8 +71,9 @@ jobs:
             youtube_seen.json
             youtube_seen_titles.json
             youtube_seen_events.json
+            match_seen.json
           key: matchwire-state-${{ github.run_id }}
 
       - name: Clean up sensitive runtime files
         if: always()
-        run: rm -f youtube_token.json .youtube_queue_token matchwire_queue_story.json
+        run: rm -f youtube_token.json .youtube_queue_token matchwire_queue_story.json matchwire_match.json

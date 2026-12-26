@@ -29,6 +29,11 @@ from news_filter import (
     parse_published_dt,
     save_seen_events,
 )
+from match_stats import (
+    fetch_recent_finished_matches,
+    render_match_telegram_card,
+    send_match_to_telegram,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 PYTHON_BIN = sys.executable
@@ -37,6 +42,9 @@ VIDEO = BASE_DIR / "matchwire_news_short.mp4"
 SEEN_FILE = BASE_DIR / "youtube_seen.json"
 TITLE_SEEN_FILE = BASE_DIR / "youtube_seen_titles.json"
 EVENTS_SEEN_FILE = BASE_DIR / "youtube_seen_events.json"
+MATCH_SEEN_FILE = BASE_DIR / "match_seen.json"
+MATCH_JSON_FILE = BASE_DIR / "matchwire_match.json"
+MATCH_CARD_FILE = BASE_DIR / "matchwire_tg_match.png"
 METADATA_FILE = BASE_DIR / "matchwire_latest.json"
 
 QUEUE_URL = "https://matchwire.darkjackerdj.workers.dev/youtube-queue"
@@ -342,6 +350,111 @@ def _select_next_story(queue: list[dict], seen: list, seen_titles: list, seen_ev
     return top_story
 
 
+def _get_telegram_bot_token() -> str:
+    env_tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    env_file = BASE_DIR / ".env"
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("BOT_TOKEN="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def process_finished_matches(max_per_run: int = 1) -> None:
+    """Fetch major finished matches (no ISL/minor tiers), render 433 Short + Telegram card."""
+    seen_matches = _load_json_list(MATCH_SEEN_FILE)
+    try:
+        matches = fetch_recent_finished_matches(max_age_hours=14.0)
+    except Exception as exc:
+        log(f"⚠️ Match centre poll failed: {exc}")
+        return
+
+    pending = [m for m in matches if m.get("event_id") and m["event_id"] not in seen_matches]
+    if not pending:
+        log("⚽ No new big-match results pending.")
+        return
+
+    bot_token = _get_telegram_bot_token()
+    processed = 0
+    for match in pending:
+        if processed >= max_per_run:
+            break
+        eid = match["event_id"]
+        home = match["home"]
+        away = match["away"]
+        league = match.get("league", "Football")
+        headline = f"{home['short']} {home['score']}-{away['score']} {away['short']} | {league} Stats & MOTM"
+        log(f"🏟️ Processing big match result: {headline} (event={eid})")
+
+        MATCH_JSON_FILE.write_text(json.dumps(match, indent=2))
+        bullets = []
+        if match.get("motm"):
+            motm = match["motm"]
+            bullets.append(f"MOTM: {motm['name']} ({motm['rating']:.1f} • {motm.get('highlights') or 'Top Star'})")
+        if match.get("underrated"):
+            und = match["underrated"]
+            bullets.append(f"Underrated Star: {und['name']} ({und['rating']:.1f} • {und.get('highlights') or 'Unsung Hero'})")
+
+        METADATA_FILE.write_text(json.dumps({
+            "title": headline,
+            "source": f"ESPN / {league}",
+            "link": "https://www.youtube.com/@matchwirenews-m1z",
+            "summary": f"Full Time: {home['short']} {home['score']} - {away['score']} {away['short']}",
+            "bullets": bullets,
+            "badge": f"{league.upper()} RECAP",
+            "hashtags": ["#Matchwire", "#Football", "#FootballStats", "#PlayerRatings", "#Shorts"],
+            "tags": ["football", "soccer", home["short"], away["short"], league, "player ratings", "motm"],
+        }, indent=2))
+
+        subprocess.run(
+            [PYTHON_BIN, str(BASE_DIR / "youtube_news_short.py"), "--match-file", str(MATCH_JSON_FILE)],
+            check=True,
+            cwd=str(BASE_DIR),
+        )
+
+        match_story = {
+            "title": headline,
+            "source": league,
+            "link": "https://www.youtube.com/@matchwirenews-m1z",
+        }
+        youtube_url = None
+        quota_blocked = False
+        try:
+            video_id = upload_to_youtube(match_story)
+            youtube_url = f"https://www.youtube.com/shorts/{video_id}"
+        except HttpError as exc:
+            err_text = str(exc)
+            log(f"YOUTUBE MATCH UPLOAD ERROR: {exc}")
+            if (
+                "uploadLimitExceeded" in err_text
+                or "number of videos they may upload" in err_text
+                or "rateLimitExceeded" in err_text
+                or "Video Uploads per day" in err_text
+                or "Quota exceeded for quota metric" in err_text
+            ):
+                quota_blocked = True
+            else:
+                raise
+
+        if bot_token:
+            try:
+                card_path = render_match_telegram_card(match, MATCH_CARD_FILE)
+                sent_tg = send_match_to_telegram(match, card_path, bot_token, "@matchwirenews", youtube_url=youtube_url)
+                log(f"📲 Telegram 433 match card sent={sent_tg} (event={eid})")
+            except Exception as exc:
+                log(f"⚠️ Telegram match card send error: {exc}")
+        else:
+            log("ℹ️ TELEGRAM_BOT_TOKEN not configured; skipping Telegram match card.")
+
+        if youtube_url or quota_blocked:
+            seen_matches.append(eid)
+            _save_json_list(MATCH_SEEN_FILE, seen_matches[-300:])
+            processed += 1
+
+
 def main() -> None:
     once_mode = "--once" in sys.argv
     is_ci = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -370,11 +483,13 @@ def main() -> None:
             except Exception as exc:
                 log(f"⚠️ Could not read YouTube queue: {exc}")
                 if once_mode:
+                    process_finished_matches()
                     return
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
             if not queue:
+                process_finished_matches()
                 if once_mode:
                     log("📭 Queue empty. Exiting single-pass run.")
                     return
@@ -400,11 +515,13 @@ def main() -> None:
             except Exception as exc:
                 log(f"⚠️ Queue filtering/ACK error: {exc}")
                 if once_mode:
+                    process_finished_matches()
                     return
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
             if story is None:
+                process_finished_matches()
                 if once_mode:
                     log("📭 No eligible main football news remaining. Exiting.")
                     return
