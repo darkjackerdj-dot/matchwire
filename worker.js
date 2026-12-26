@@ -61,16 +61,14 @@ const LOW_VALUE_WORDS = [
   "prediction",
   "predictions",
   "opinion",
-  "analysis",
   "editorial",
   "quiz",
+  "puzzle",
   "team of the week",
   "player of the week",
+  "power ranking",
   "power rankings",
-  "ratings",
-  "ranking",
   "rankings",
-  "highlights",
   "all the goals",
   "five things",
   "things to know",
@@ -78,78 +76,140 @@ const LOW_VALUE_WORDS = [
   "questions answered",
   "everything you need to know",
   "all you need to know",
-  "what are the premier league rules",
+  "how to follow",
+  "how to watch",
+  "where to watch",
+  "tv channel",
+  "kick-off time",
+  "kickoff time",
+  "transfer needs for all",
+  "all 20 premier league",
+  "premier league rules",
   "how does it work",
-  "how do",
-  "how does",
+  "women's super league",
+  "women's world cup",
+  "wsl",
+  "nwsl",
+  "lionesses",
+  "fantasy premier league",
+  "fpl",
+  "betting",
+  "odds boost",
+  "sponsors",
+  "gambling",
+  "podcast",
+  "paper talk",
+  "market bubble",
+  "still the best around",
+  "running stats",
 ];
 
-const FOOTBALL_WORDS = [
-  "football",
-  "soccer",
-  "premier league",
+// Core Raf-Talks-tier clubs, superstars, legends, managers & pinnacle tournaments
+const RAF_TALKS_ENTITIES = [
   "champions league",
   "europa league",
-  "conference league",
   "world cup",
-  "fa cup",
-  "league cup",
-  "la liga",
-  "bundesliga",
-  "serie a",
-  "ligue 1",
-  "arsenal",
-  "chelsea",
-  "liverpool",
-  "manchester united",
-  "manchester city",
-  "tottenham",
-  "newcastle",
-  "aston villa",
-  "everton",
-  "west ham",
-  "brighton",
-  "fulham",
-  "crystal palace",
-  "nottingham forest",
-  "wolves",
-  "bournemouth",
-  "brentford",
-  "leeds",
-  "sunderland",
+  "ballon d'or",
+  "ballon dor",
+  "copa america",
+  "nations league",
+  "uefa euro",
+  "euro 202",
   "real madrid",
   "barcelona",
-  "atletico madrid",
+  "barca",
+  "manchester united",
+  "man utd",
+  "man united",
+  "manchester city",
+  "man city",
+  "liverpool",
+  "arsenal",
+  "chelsea",
+  "tottenham",
+  "spurs",
   "bayern",
-  "borussia dortmund",
+  "bayern munich",
   "psg",
   "paris saint-germain",
+  "atletico madrid",
   "juventus",
   "inter milan",
   "ac milan",
   "napoli",
-  "roma",
-  "santos",
+  "borussia dortmund",
+  "dortmund",
+  "al nassr",
+  "al-nassr",
+  "al hilal",
+  "inter miami",
+  "argentina",
+  "brazil",
+  "portugal",
+  "messi",
+  "ronaldo",
+  "cristiano",
   "neymar",
-  "manager",
-  "coach",
-  "player",
-  "players",
-  "striker",
-  "midfielder",
-  "defender",
-  "goalkeeper",
-  "referee",
-  "var",
-  "transfer",
-  "transfers",
-  "injury",
-  "injured",
-  "squad",
-  "match",
-  "goal",
-  "goals",
+  "mbappe",
+  "haaland",
+  "vinicius",
+  "vini jr",
+  "bellingham",
+  "yamal",
+  "lamine yamal",
+  "raphinha",
+  "lewandowski",
+  "pedri",
+  "gavi",
+  "rodri",
+  "palmer",
+  "salah",
+  "saka",
+  "foden",
+  "kane",
+  "musiala",
+  "wirtz",
+  "alexander-arnold",
+  "trent",
+  "odegaard",
+  "rice",
+  "isak",
+  "gyokeres",
+  "rashford",
+  "fernandes",
+  "balde",
+  "pulisic",
+  "van dijk",
+  "alisson",
+  "courtois",
+  "ter stegen",
+  "modric",
+  "kroos",
+  "dembele",
+  "guardiola",
+  "arteta",
+  "slot",
+  "flick",
+  "ancelotti",
+  "xabi alonso",
+  "amorim",
+  "maresca",
+  "pochettino",
+  "tuchel",
+  "klopp",
+  "mourinho",
+  "luis enrique",
+  "rooney",
 ];
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasPhrase(text, phrase) {
+  const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(phrase)}(?![a-z0-9])`, "i");
+  return re.test(text);
+}
 
 function normalize(text) {
   return text
@@ -195,29 +255,36 @@ function isRumour(title) {
   return RUMOUR_WORDS.some((word) => text.includes(word));
 }
 
-function isGoodNews(title, link = "") {
+function isGoodNews(title, link = "", summary = "") {
   const text = normalize(title);
+  const fullText = normalize(`${title} ${summary}`);
   const urlLow = String(link || "").toLowerCase();
 
-  if (!FOOTBALL_WORDS.some((word) => text.includes(word))) {
-    return false;
-  }
+  if (!text) return false;
 
-  if (LOW_VALUE_WORDS.some((word) => text.includes(word))) {
-    return false;
-  }
-
-  // Filter live-blog / minute-by-minute ticker spam so Telegram gets real stories
+  // Reject live-blog / minute-by-minute ticker spam
   if (
-    /\bteam news live\b|\bas it happened\b|\blive updates?\b/.test(text) ||
+    /^live\b|\blive\s*:|\bteam news live\b|\bas it happened\b|\blive updates?\b/.test(text) ||
     /(?:–|-|\|)\s*live!?$/.test(text) ||
     /\blive!$/.test(text) ||
-    /\/football\/live\/|\/live-blog\b|\/liveblog\b/.test(urlLow)
+    /\/football\/live\/|\/live-blog\b|\/liveblog\b|\/womens\b|\/women-/.test(urlLow)
   ) {
     return false;
   }
 
-  return true;
+  // Reject lower-tier / youth / women's / TV-guide / trivia / filler fluff
+  if (LOW_VALUE_WORDS.some((word) => hasPhrase(fullText, word))) {
+    return false;
+  }
+  if (/\b(?:u18|u19|u21|u23|women's|indian football|indian super league|aiff|isl|championship|league one|league two|scottish|south africa|usmnt)\b/.test(fullText)) {
+    return false;
+  }
+  if (/history\?$/.test(text)) {
+    return false;
+  }
+
+  // Require at least one Raf-Talks-tier major club, superstar, manager, or pinnacle competition in headline
+  return RAF_TALKS_ENTITIES.some((entity) => hasPhrase(text, entity));
 }
 
 function hashString(text) {
@@ -312,8 +379,15 @@ async function fetchFeed(source) {
         continue;
       }
 
-      if (!isGoodNews(title, link)) {
+      if (!isGoodNews(title, link, summary)) {
         continue;
+      }
+
+      if (published) {
+        const pubTs = Date.parse(published);
+        if (Number.isFinite(pubTs) && Date.now() - pubTs > 14 * 60 * 60 * 1000) {
+          continue;
+        }
       }
 
       articles.push({

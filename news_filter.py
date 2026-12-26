@@ -155,16 +155,14 @@ MAJOR_CLUBS = (
     "juventus",
     "inter milan",
     "ac milan",
+    "napoli",
     "al-nassr",
     "al nassr",
+    "al hilal",
     "inter miami",
     "argentina",
     "brazil",
-    "england",
-    "france",
-    "spain",
     "portugal",
-    "germany",
 )
 
 MAJOR_FIGURES = (
@@ -172,12 +170,14 @@ MAJOR_FIGURES = (
     "haaland",
     "salah",
     "vinicius",
+    "vini jr",
     "bellingham",
     "yamal",
     "lamine yamal",
     "messi",
     "ronaldo",
     "cristiano ronaldo",
+    "cristiano",
     "palmer",
     "saka",
     "rodri",
@@ -185,8 +185,24 @@ MAJOR_FIGURES = (
     "wirtz",
     "musiala",
     "pedri",
+    "gavi",
     "raphinha",
     "lewandowski",
+    "balde",
+    "pulisic",
+    "alexander-arnold",
+    "trent",
+    "rashford",
+    "fernandes",
+    "gyokeres",
+    "isak",
+    "van dijk",
+    "alisson",
+    "courtois",
+    "ter stegen",
+    "modric",
+    "kroos",
+    "dembele",
     "slot",
     "guardiola",
     "arteta",
@@ -194,11 +210,14 @@ MAJOR_FIGURES = (
     "flick",
     "ancelotti",
     "alonso",
+    "xabi alonso",
     "maresca",
+    "pochettino",
     "tuchel",
     "klopp",
     "mourinho",
     "luis enrique",
+    "rooney",
     "neymar",
     "richarlison",
     "odegaard",
@@ -382,11 +401,15 @@ def evaluate_main_football_news(
         return False, 0, "Non-English article filtered"
 
     link_lower = str(story.get("link") or "").lower()
+    title_lower = title.lower()
     if (
         "/live/" in link_lower
         or "/live-blog" in link_lower
-        or "team news live" in title.lower()
-        or title.lower().endswith(("– live", "- live", "live!"))
+        or "/womens" in link_lower
+        or "team news live" in title_lower
+        or title_lower.startswith(("live ", "live:"))
+        or " live:" in title_lower
+        or title_lower.endswith(("– live", "- live", "live!"))
     ):
         return False, 0, "Live blog URL/headline filtered"
 
@@ -395,22 +418,63 @@ def evaluate_main_football_news(
         return False, 0, f"Stale story ({age:.1f}h old > {max_age_hours}h)"
 
     text = f"{title} {summary}".lower()
-    title_lower = title.lower()
 
     for phrase in RUMOUR_PHRASES:
         if _contains_phrase(title_lower, phrase):
             return False, 0, f"Roundup filtered ({phrase})"
 
-    for phrase in ("quiz", "puzzle", "betting", "odds boost"):
-        if _contains_phrase(title_lower, phrase):
-            return False, 0, f"Non-news content filtered ({phrase})"
+    for phrase in (
+        "quiz",
+        "puzzle",
+        "betting",
+        "odds boost",
+        "how to follow",
+        "how to watch",
+        "where to watch",
+        "transfer needs for all",
+        "all 20 premier league",
+        "power ranking",
+        "power rankings",
+        "running stats",
+        "market bubble",
+        "still the best around",
+        "sponsors",
+        "gambling",
+        "podcast",
+        "indian football",
+        "aiff",
+        "usmnt",
+    ):
+        if _contains_phrase(text, phrase):
+            return False, 0, f"Low-value/non-main content filtered ({phrase})"
 
-    score = 2
+    for phrase in LOWER_TIER_PHRASES:
+        if _contains_phrase(text, phrase):
+            return False, 0, f"Youth/women/lower-tier filtered ({phrase})"
+
+    if title_lower.endswith("history?"):
+        return False, 0, "Trivia/history feature filtered"
+
+    pinnacle_comps = (
+        "champions league",
+        "europa league",
+        "world cup",
+        "ballon d'or",
+        "copa america",
+        "nations league",
+        "euro 202",
+        "uefa euro",
+    )
+    pinnacle_hits = sum(1 for c in pinnacle_comps if _contains_phrase(title_lower, c))
     comp_hits = sum(1 for c in TOP_COMPETITIONS if _contains_phrase(text, c))
-    club_hits = sum(1 for c in MAJOR_CLUBS if _contains_phrase(text, c))
-    figure_hits = sum(1 for f in MAJOR_FIGURES if _contains_phrase(text, f))
+    club_hits = sum(1 for c in MAJOR_CLUBS if _contains_phrase(title_lower, c))
+    figure_hits = sum(1 for f in MAJOR_FIGURES if _contains_phrase(title_lower, f))
     signal_hits = sum(1 for s in HARD_NEWS_SIGNALS if _contains_phrase(text, s))
 
+    if pinnacle_hits == 0 and club_hits == 0 and figure_hits == 0:
+        return False, 0, "Not a Raf-Talks-tier big club, star, or major competition"
+
+    score = 2
     score += min(comp_hits, 2) * 4
     score += min(club_hits, 2) * 4
     score += min(figure_hits, 2) * 4
