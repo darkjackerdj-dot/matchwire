@@ -479,19 +479,21 @@ def evaluate_main_football_news(
 
 def _detect_badge_and_palette(text: str) -> tuple[str, tuple[int, int, int], tuple[int, int, int]] | None:
     if any(_contains_phrase(text, w) for w in ("sacked", "dismissed", "resigns", "resigned", "appointed", "new coach", "manager", "head coach")):
-        return "MANAGERIAL NEWS", (255, 166, 0), (255, 94, 0)
-    if any(_contains_phrase(text, w) for w in ("injury", "injured", "ruled out", "surgery", "suspended", "ban", "banned", "red card")):
-        return "INJURY & TEAM NEWS", (255, 71, 102), (255, 138, 91)
+        return "MANAGERIAL NEWS", (228, 162, 52), (210, 110, 32)
+    if any(_contains_phrase(text, w) for w in ("injury", "injured", "ruled out", "surgery", "suspended", "red card")):
+        return "INJURY & TEAM NEWS", (225, 58, 78), (235, 120, 82)
     if any(_contains_phrase(text, w) for w in ("beats", "beat", "defeats", "defeated", "win", "wins", "draw", "draws", "thrash", "stuns", "shocks", "scores", "scored", "goal", "goals", "semi-final", "final", "cup", "trophy", "title")):
-        return "MATCH REPORT", (0, 229, 184), (38, 208, 124)
+        return "MATCH REPORT", (16, 185, 129), (45, 212, 191)
     if any(_contains_phrase(text, w) for w in ("official", "confirmed", "signs", "signed", "signing", "joins", "joined", "move", "transfer", "contract", "deal agreed")):
-        return "TRANSFER UPDATE", (255, 196, 0), (0, 229, 184)
+        return "TRANSFER UPDATE", (224, 178, 62), (16, 185, 129)
     if _contains_phrase(text, "champions league"):
         return "CHAMPIONS LEAGUE", (56, 189, 248), (99, 102, 241)
     if _contains_phrase(text, "premier league"):
-        return "PREMIER LEAGUE", (0, 229, 184), (168, 85, 247)
+        return "PREMIER LEAGUE", (16, 185, 129), (168, 85, 247)
     if _contains_phrase(text, "world cup"):
-        return "WORLD CUP", (255, 196, 0), (0, 229, 184)
+        return "WORLD CUP", (224, 178, 62), (16, 185, 129)
+    if any(_contains_phrase(text, w) for w in ("ban", "banned")):
+        return "FOOTBALL NEWS", (225, 58, 78), (235, 120, 82)
     return None
 
 
@@ -505,8 +507,8 @@ def classify_story(title: str, summary: str = "") -> dict:
         badge, accent, accent_alt = detected
     else:
         badge = "FOOTBALL NEWS"
-        accent = (0, 229, 184)
-        accent_alt = (0, 168, 255)
+        accent = (16, 185, 129)
+        accent_alt = (56, 189, 248)
 
     hashtags = ["#Football", "#FootballNews", "#Shorts", "#Matchwire"]
     tags = [
