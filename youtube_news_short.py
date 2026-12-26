@@ -889,20 +889,20 @@ def _draw_masthead(draw: ImageDraw.ImageDraw, right_label: str, accent: tuple[in
     brand_font = load_font("black", 24)
     _draw_tracked_text(draw, (82, 136), "MATCHWIRE", brand_font, (246, 248, 251, 255), tracking=4)
 
-    # Subtle right metadata tag with 1px platinum hairline
+    # Subtle right metadata tag with 1px platinum hairline (symmetric 54px top margin)
     tag_font = load_font("condensed", 21)
     tag_txt = right_label.upper()
     tb = draw.textbbox((0, 0), tag_txt, font=tag_font)
     tw = tb[2] - tb[0]
-    px0 = 948 - (tw + 32)
-    draw.rounded_rectangle((px0, 132, 948, 170), radius=6, fill=(10, 15, 23, 195), outline=(255, 255, 255, 42), width=1)
+    px0 = 1026 - (tw + 32)
+    draw.rounded_rectangle((px0, 132, 1026, 170), radius=6, fill=(10, 15, 23, 195), outline=(255, 255, 255, 42), width=1)
     draw.text((px0 + 16, 139), tag_txt, font=tag_font, fill=(195, 206, 220, 255))
 
 
 def prepare_beat_visuals(image_paths: list[str], num_beats: int, accent: tuple[int, int, int]) -> list[dict]:
-    """Prepare full-bleed cover visual for Hook and clean cinema frames + studio backdrops for Story beats."""
+    """Prepare full-bleed cover visuals for Hook and Story beats so Part 1/2/3 match Hook scale seamlessly."""
     opened = [Image.open(p).convert("RGB") for p in image_paths]
-    crop_centers = [(0.5, 0.25), (0.5, 0.20), (0.28, 0.35), (0.72, 0.35)]
+    crop_centers = [(0.5, 0.22), (0.5, 0.18), (0.5, 0.26), (0.5, 0.20)]
 
     visuals = []
     for i in range(num_beats):
@@ -918,22 +918,27 @@ def prepare_beat_visuals(image_paths: list[str], num_beats: int, accent: tuple[i
             bg = Image.new("RGB", (540, 960), (7, 11, 17))
             bg_path = Path(f"matchwire_beat_bg_{i}.jpg")
             bg.save(bg_path, "JPEG", quality=90)
-        else:
-            # Story beats: Crisp 900x480 cinema frame over deep blurred studio backdrop
-            hero = ImageOps.fit(src, (900, 480), method=Image.Resampling.LANCZOS, centering=c)
+        elif i < num_beats - 1:
+            # Story beats (Part 1 / Part 2 / Part 3): Full-bleed 1080x880 top stage photo (no small cropped box!)
+            hero = ImageOps.fit(src, (1080, 880), method=Image.Resampling.LANCZOS, centering=c)
             hero_path = Path(f"matchwire_beat_hero_{i}.jpg")
             hero.save(hero_path, "JPEG", quality=94)
 
-            bg = ImageOps.fit(src, (540, 960), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-            bg = bg.filter(ImageFilter.GaussianBlur(28 if i < num_beats - 1 else 34))
-            alpha = 205 if i < num_beats - 1 else 218
-            bg = Image.alpha_composite(bg.convert("RGBA"), Image.new("RGBA", (540, 960), (7, 11, 17, alpha))).convert("RGB")
+            bg = Image.new("RGB", (540, 960), (7, 11, 17))
+            bg_path = Path(f"matchwire_beat_bg_{i}.jpg")
+            bg.save(bg_path, "JPEG", quality=90)
+        else:
+            # Outro beat: Deep blurred studio backdrop with subtle accent aura
+            hero_path = Path(f"matchwire_beat_hero_{i}.jpg")
+            ImageOps.fit(src, (540, 960), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5)).save(hero_path, "JPEG", quality=85)
 
-            if i == num_beats - 1:
-                glow = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
-                ImageDraw.Draw(glow).ellipse((70, 110, 470, 520), fill=(*accent, 44))
-                glow = glow.filter(ImageFilter.GaussianBlur(60))
-                bg = Image.alpha_composite(bg.convert("RGBA"), glow).convert("RGB")
+            bg = ImageOps.fit(src, (540, 960), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+            bg = bg.filter(ImageFilter.GaussianBlur(34))
+            bg = Image.alpha_composite(bg.convert("RGBA"), Image.new("RGBA", (540, 960), (7, 11, 17, 222))).convert("RGB")
+            glow = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
+            ImageDraw.Draw(glow).ellipse((70, 110, 470, 520), fill=(*accent, 44))
+            glow = glow.filter(ImageFilter.GaussianBlur(60))
+            bg = Image.alpha_composite(bg.convert("RGBA"), glow).convert("RGB")
 
             bg_path = Path(f"matchwire_beat_bg_{i}.jpg")
             bg.save(bg_path, "JPEG", quality=90)
@@ -943,40 +948,19 @@ def prepare_beat_visuals(image_paths: list[str], num_beats: int, accent: tuple[i
 
 
 def _build_cinema_frame_hud(accent: tuple[int, int, int], right_tag: str, source: str) -> Image.Image:
-    """Subtle hairline-framed cinema bezel for story beat photos (900x480 at x=48, y=218)."""
+    """Full-bleed velvety gradient frame + masthead for Story beats (matches Hook scale 100%)."""
     frame = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     df = ImageDraw.Draw(frame)
+
+    for y in range(440, HEIGHT):
+        if y < 880:
+            ratio = (y - 440) / 440.0
+            alpha = int(255 * (ratio ** 1.45))
+        else:
+            alpha = 255
+        df.line((0, y, WIDTH, y), fill=(7, 11, 17, alpha))
+
     _draw_masthead(df, right_tag, accent)
-
-    hx0, hy0, hx1, hy1 = 48, 218, 948, 698
-    # Soft dark drop shadow behind photo frame
-    shadow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    ImageDraw.Draw(shadow).rounded_rectangle((hx0 - 4, hy0 + 6, hx1 + 4, hy1 + 14), radius=16, fill=(0, 0, 0, 160))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(14))
-    # Cut out inside photo box so shadow only appears outside
-    mask_clear = Image.new("L", (WIDTH, HEIGHT), 255)
-    ImageDraw.Draw(mask_clear).rectangle((hx0, hy0, hx1, hy1), fill=0)
-    shadow.putalpha(Image.composite(shadow.split()[3], Image.new("L", (WIDTH, HEIGHT), 0), mask_clear))
-    frame = Image.alpha_composite(frame, shadow)
-
-    # Clean 14px corner bezel + 1px platinum hairline
-    corner_mask = Image.new("L", (WIDTH, HEIGHT), 0)
-    ImageDraw.Draw(corner_mask).rectangle((hx0, hy0, hx1, hy1), fill=255)
-    ImageDraw.Draw(corner_mask).rounded_rectangle((hx0, hy0, hx1, hy1), radius=14, fill=0)
-    bezel = Image.new("RGBA", (WIDTH, HEIGHT), (9, 14, 21, 255))
-    bezel.putalpha(corner_mask)
-    frame = Image.alpha_composite(frame, bezel)
-
-    df = ImageDraw.Draw(frame)
-    df.rounded_rectangle((hx0, hy0, hx1, hy1), radius=14, outline=(255, 255, 255, 52), width=1)
-    # Subtle 3px editorial accent bar along bottom-left of photo
-    df.rectangle((hx0 + 20, hy1 - 3, hx0 + 130, hy1), fill=(*accent, 235))
-
-    # Minimal source tag in bottom-left corner of photo
-    src_font = load_font("condensed", 19)
-    sb = df.textbbox((0, 0), source, font=src_font)
-    df.rounded_rectangle((hx0 + 16, hy1 - 44, hx0 + 16 + (sb[2] - sb[0]) + 22, hy1 - 14), radius=4, fill=(7, 11, 17, 215))
-    df.text((hx0 + 27, hy1 - 39), source, font=src_font, fill=(230, 236, 242, 255))
     return frame
 
 
@@ -1069,7 +1053,7 @@ def create_beat_huds(article: dict) -> list[dict]:
             card = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
             dc = ImageDraw.Draw(card)
 
-            h_font, h_lines, h_step = _fit_text_block(dc, title, "black", (54, 48, 43, 38), 860, 4)
+            h_font, h_lines, h_step = _fit_text_block(dc, title, "black", (54, 48, 43, 38), 870, 4)
             text_h = len(h_lines) * h_step
             headline_y = max(920, min(1090, 1340 - text_h))
 
@@ -1077,7 +1061,7 @@ def create_beat_huds(article: dict) -> list[dict]:
                 _paste_crest_medallion(
                     card,
                     crest_img,
-                    x=822,
+                    x=832,
                     y=max(735, headline_y - 168),
                     box_size=122,
                     accent=accent,
@@ -1086,24 +1070,24 @@ def create_beat_huds(article: dict) -> list[dict]:
                 dc = ImageDraw.Draw(card)
 
             # Sleek 56x4 editorial accent rule + tracked uppercase kicker
-            dc.rectangle((56, headline_y - 58, 116, headline_y - 54), fill=(*accent, 255))
+            dc.rectangle((54, headline_y - 58, 114, headline_y - 54), fill=(*accent, 255))
             kicker_font = load_font("condensed", 23)
-            _draw_tracked_text(dc, (132, headline_y - 68), f"{badge}  •  BREAKING", kicker_font, (*accent, 255), tracking=2)
+            _draw_tracked_text(dc, (130, headline_y - 68), f"{badge}  •  BREAKING", kicker_font, (*accent, 255), tracking=2)
 
             y_cur = headline_y
             for line in h_lines:
-                dc.text((58, y_cur + 3), line, font=h_font, fill=(0, 0, 0, 195))
-                dc.text((56, y_cur), line, font=h_font, fill=(246, 248, 251, 255))
+                dc.text((56, y_cur + 3), line, font=h_font, fill=(0, 0, 0, 195))
+                dc.text((54, y_cur), line, font=h_font, fill=(246, 248, 251, 255))
                 y_cur += h_step
 
             # Classic two-tone Lower-Third Broadcast Studio Bar (y=1410..1468)
             bar_y0, bar_y1 = 1412, 1468
-            dc.rectangle((56, bar_y0, 948, bar_y1), fill=(15, 22, 34, 240))
-            dc.rectangle((56, bar_y0, 236, bar_y1), fill=(*accent, 255))
-            dc.line((56, bar_y0, 948, bar_y0), fill=(255, 255, 255, 48), width=1)
-            dc.line((56, bar_y1, 948, bar_y1), fill=(255, 255, 255, 32), width=1)
+            dc.rectangle((54, bar_y0, 962, bar_y1), fill=(15, 22, 34, 240))
+            dc.rectangle((54, bar_y0, 236, bar_y1), fill=(*accent, 255))
+            dc.line((54, bar_y0, 962, bar_y0), fill=(255, 255, 255, 48), width=1)
+            dc.line((54, bar_y1, 962, bar_y1), fill=(255, 255, 255, 32), width=1)
 
-            dc.text((76, bar_y0 + 15), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
+            dc.text((74, bar_y0 + 15), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
             dc.text((258, bar_y0 + 16), f"{badge}   |   SOURCE: {source}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
             card_path = Path(f"matchwire_hud_{idx}_card.png")
@@ -1114,47 +1098,57 @@ def create_beat_huds(article: dict) -> list[dict]:
             step = beat["step"]
             total_steps = beat["total_steps"]
             frame_img = _build_cinema_frame_hud(accent, f"PART 0{step} / 0{total_steps}", source)
-            if crest_img is not None:
-                _paste_crest_medallion(frame_img, crest_img, x=846, y=236, box_size=84, accent=accent)
             frame_path = Path(f"matchwire_hud_{idx}_frame.png")
             frame_img.save(frame_path)
 
             card = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
             dc = ImageDraw.Draw(card)
-            s_font, s_lines, s_step = _fit_text_block(dc, beat["text"], "semibold", (40, 36, 33, 29), 824, 6)
-            recap_font = load_font("medium", 23)
+            s_font, s_lines, s_step = _fit_text_block(dc, beat["text"], "semibold", (44, 40, 36, 32), 836, 6)
+            recap_font = load_font("medium", 24)
             recap_short = title if len(title) <= 62 else title[:59].rsplit(" ", 1)[0] + "..."
 
-            card_top = 742
+            card_top = 790
             text_h = len(s_lines) * s_step
-            card_bottom = min(1495, max(1165, card_top + 132 + text_h + 96))
-
-            # Classic obsidian glass panel with 1px platinum hairline + 4px top editorial accent bar
-            dc.rounded_rectangle((48, card_top, 948, card_bottom), radius=14, fill=(10, 15, 24, 230), outline=(255, 255, 255, 36), width=1)
-            dc.rectangle((48, card_top, 948, card_top + 4), fill=(*accent, 245))
+            card_bottom = min(1485, max(1250, card_top + 140 + text_h + 102))
 
             if crest_img is not None:
-                _paste_crest_watermark(card, crest_img, x=710, y=card_top + 125, size=200, alpha=20)
+                _paste_crest_medallion(
+                    card,
+                    crest_img,
+                    x=832,
+                    y=638,
+                    box_size=118,
+                    accent=accent,
+                    club_label=club_name,
+                )
+                dc = ImageDraw.Draw(card)
+
+            # Classic obsidian glass panel centered safely (x=54..962) with 1px hairline + 4px accent stripe
+            dc.rounded_rectangle((54, card_top, 962, card_bottom), radius=14, fill=(10, 15, 24, 236), outline=(255, 255, 255, 38), width=1)
+            dc.rectangle((54, card_top, 962, card_top + 4), fill=(*accent, 245))
+
+            if crest_img is not None:
+                _paste_crest_watermark(card, crest_img, x=724, y=card_top + 135, size=205, alpha=20)
                 dc = ImageDraw.Draw(card)
 
             # Tracked kicker row: "01  •  THE DEAL"
-            kicker_font = load_font("condensed", 23)
-            _draw_tracked_text(dc, (84, card_top + 32), f"0{step}  •  {beat['label']}", kicker_font, (*accent, 255), tracking=2)
+            kicker_font = load_font("condensed", 24)
+            _draw_tracked_text(dc, (90, card_top + 32), f"0{step}  •  {beat['label']}", kicker_font, (*accent, 255), tracking=2)
 
             # Segmented progress bar in top-right of panel
-            seg_x = 912 - (total_steps * 36)
+            seg_x = 926 - (total_steps * 36)
             for d_idx in range(1, total_steps + 1):
                 fill_c = (*accent, 255) if d_idx <= step else (255, 255, 255, 42)
                 dc.rectangle((seg_x, card_top + 41, seg_x + 28, card_top + 45), fill=fill_c)
                 seg_x += 36
 
-            dc.text((84, card_top + 68), recap_short, font=recap_font, fill=(160, 174, 192, 255))
-            dc.line((84, card_top + 108, 912, card_top + 108), fill=(255, 255, 255, 28), width=1)
+            dc.text((90, card_top + 70), recap_short, font=recap_font, fill=(160, 174, 192, 255))
+            dc.line((90, card_top + 112, 926, card_top + 112), fill=(255, 255, 255, 28), width=1)
 
             _draw_highlighted_lines(
                 dc,
-                84,
-                card_top + 134,
+                90,
+                card_top + 138,
                 s_lines,
                 s_font,
                 s_step,
@@ -1164,8 +1158,8 @@ def create_beat_huds(article: dict) -> list[dict]:
 
             # Clean editorial attribution line at panel bottom
             footer_y = card_bottom - 52
-            dc.line((84, footer_y - 16, 912, footer_y - 16), fill=(255, 255, 255, 22), width=1)
-            dc.text((84, footer_y), f"MATCHWIRE  |  {source}", font=load_font("condensed", 20), fill=(158, 172, 190, 255))
+            dc.line((90, footer_y - 16, 926, footer_y - 16), fill=(255, 255, 255, 22), width=1)
+            dc.text((90, footer_y), f"MATCHWIRE  |  {source}", font=load_font("condensed", 20), fill=(158, 172, 190, 255))
 
             card_path = Path(f"matchwire_hud_{idx}_card.png")
             card.save(card_path)
@@ -1176,47 +1170,47 @@ def create_beat_huds(article: dict) -> list[dict]:
             d3 = ImageDraw.Draw(hud3)
             d3.rectangle((0, 0, WIDTH, 5), fill=(255, 255, 255, 38))
 
-            center_x = 500
+            center_x = WIDTH // 2
             if LOGO_PATH.exists():
-                logo_size = 470
+                logo_size = 480
                 logo_img = Image.open(LOGO_PATH).convert("RGBA").resize(
                     (logo_size, logo_size), Image.Resampling.LANCZOS
                 )
                 badge_glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
                 ImageDraw.Draw(badge_glow).ellipse(
-                    (center_x - 245, 210, center_x + 245, 700),
+                    (center_x - 250, 200, center_x + 250, 700),
                     fill=(*accent, 52),
                 )
                 badge_glow = badge_glow.filter(ImageFilter.GaussianBlur(60))
                 hud3 = Image.alpha_composite(hud3, badge_glow)
-                hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 220))
+                hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 210))
                 d3 = ImageDraw.Draw(hud3)
-                outro_top = 760
+                outro_top = 755
             else:
-                outro_top = 740
+                outro_top = 735
 
-            # Classic hairline editorial panel with 4px top accent bar
-            d3.rounded_rectangle((72, outro_top, 928, outro_top + 500), radius=14, fill=(10, 15, 24, 232), outline=(255, 255, 255, 36), width=1)
-            d3.rectangle((72, outro_top, 928, outro_top + 4), fill=(*accent, 245))
+            # Symmetrically centered outro panel (center_x = 540) with inner safe text padding
+            d3.rounded_rectangle((76, outro_top, 1004, outro_top + 510), radius=14, fill=(10, 15, 24, 232), outline=(255, 255, 255, 36), width=1)
+            d3.rectangle((76, outro_top, 1004, outro_top + 4), fill=(*accent, 245))
 
             k_font = load_font("condensed", 23)
             k_txt = "JOIN THE DEBATE"
             kw = sum((d3.textbbox((0, 0), c, font=k_font)[2] - d3.textbbox((0, 0), c, font=k_font)[0]) + 4 for c in k_txt) - 4
             _draw_tracked_text(d3, (center_x - kw // 2, outro_top + 46), k_txt, k_font, (*accent, 255), tracking=4)
 
-            q_font, q_lines, q_step = _fit_text_block(d3, beat["text"], "black", (38, 34, 30), 760, 2)
+            q_font, q_lines, q_step = _fit_text_block(d3, beat["text"], "black", (38, 34, 30), 780, 2)
             qy = outro_top + 102
             for ql in q_lines:
                 qb = d3.textbbox((0, 0), ql, font=q_font)
                 d3.text((center_x - (qb[2] - qb[0]) // 2, qy), ql, font=q_font, fill=(246, 248, 251, 255))
                 qy += q_step
 
-            d3.line((132, outro_top + 230, 868, outro_top + 230), fill=(255, 255, 255, 30), width=1)
+            d3.line((136, outro_top + 234, 944, outro_top + 234), fill=(255, 255, 255, 30), width=1)
 
             for txt, y_off, fnt, col in (
-                ("Follow @matchwirenews", 268, load_font("bold", 38), (246, 248, 251, 255)),
-                (f"Full story link in description  |  {source}", 342, load_font("medium", 25), (178, 192, 208, 255)),
-                ("Subscribe for daily football updates", 408, load_font("semibold", 28), (*accent, 255)),
+                ("Follow @matchwirenews", 272, load_font("bold", 38), (246, 248, 251, 255)),
+                (f"Full story link in description  |  {source}", 346, load_font("medium", 25), (178, 192, 208, 255)),
+                ("Subscribe for daily football updates", 412, load_font("semibold", 28), (*accent, 255)),
             ):
                 bb = d3.textbbox((0, 0), txt, font=fnt)
                 d3.text((center_x - (bb[2] - bb[0]) // 2, outro_top + y_off), txt, font=fnt, fill=col)
@@ -1290,7 +1284,7 @@ def create_video(visuals: list[dict], huds: list[dict], accent: tuple[int, int, 
             idx_cursor += 4
 
             inputs += [
-                "-i", str(vis["bg"]),
+                "-loop", "1", "-framerate", str(FPS), "-t", str(dur), "-i", str(vis["bg"]),
                 "-i", str(vis["hero"]),
                 "-loop", "1", "-framerate", str(FPS), "-t", str(dur), "-i", str(hud["frame"]),
                 "-loop", "1", "-framerate", str(FPS), "-t", str(dur), "-i", str(hud["card"]),
@@ -1300,9 +1294,9 @@ def create_video(visuals: list[dict], huds: list[dict], accent: tuple[int, int, 
             x_expr = x_expr.format(f=max(1, frames))
 
             filters += [
-                f"[{bg_i}:v]scale=810:1440,zoompan=z='min(zoom+0.0003,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg_{i}]",
-                f"[{hero_i}:v]scale=1350:720,zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s=900x480:fps={FPS},setsar=1[hero_{i}]",
-                f"[bg_{i}][hero_{i}]overlay=x=48:y=218:shortest=1[ph_{i}]",
+                f"[{bg_i}:v]scale={WIDTH}:{HEIGHT},fps={FPS},setsar=1[bg_{i}]",
+                f"[{hero_i}:v]scale=1620:1320,zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s=1080x880:fps={FPS},setsar=1[hero_{i}]",
+                f"[bg_{i}][hero_{i}]overlay=x=0:y=0:shortest=1[ph_{i}]",
                 f"[ph_{i}][{frm_i}:v]overlay=0:0:shortest=1[fr_{i}]",
                 f"[fr_{i}][{crd_i}:v]overlay=x=0:y='if(lt(t,0.38),90*pow(1-t/0.38,3),0)':shortest=1,fps={FPS},settb=1/{FPS},format=yuv420p[sc_{i}]",
             ]
@@ -1726,39 +1720,39 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     hud3 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     d3 = ImageDraw.Draw(hud3)
     d3.rectangle((0, 0, WIDTH, 5), fill=(255, 255, 255, 38))
-    center_x = 500
+    center_x = WIDTH // 2
     if LOGO_PATH.exists():
-        logo_size = 470
+        logo_size = 480
         logo_img = Image.open(LOGO_PATH).convert("RGBA").resize((logo_size, logo_size), Image.Resampling.LANCZOS)
         badge_glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-        ImageDraw.Draw(badge_glow).ellipse((center_x - 245, 210, center_x + 245, 700), fill=(*accent, 52))
+        ImageDraw.Draw(badge_glow).ellipse((center_x - 250, 200, center_x + 250, 700), fill=(*accent, 52))
         badge_glow = badge_glow.filter(ImageFilter.GaussianBlur(60))
         hud3 = Image.alpha_composite(hud3, badge_glow)
-        hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 220))
+        hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 210))
         d3 = ImageDraw.Draw(hud3)
-        outro_top = 760
+        outro_top = 755
     else:
-        outro_top = 740
+        outro_top = 735
 
-    d3.rounded_rectangle((72, outro_top, 928, outro_top + 500), radius=14, fill=(10, 15, 24, 232), outline=(255, 255, 255, 36), width=1)
-    d3.rectangle((72, outro_top, 928, outro_top + 4), fill=(*accent, 245))
+    d3.rounded_rectangle((76, outro_top, 1004, outro_top + 510), radius=14, fill=(10, 15, 24, 232), outline=(255, 255, 255, 36), width=1)
+    d3.rectangle((76, outro_top, 1004, outro_top + 4), fill=(*accent, 245))
     k_font = load_font("condensed", 23)
     k_txt = "JOIN THE DEBATE"
     kw = sum((d3.textbbox((0, 0), c, font=k_font)[2] - d3.textbbox((0, 0), c, font=k_font)[0]) + 4 for c in k_txt) - 4
     _draw_tracked_text(d3, (center_x - kw // 2, outro_top + 46), k_txt, k_font, (*accent, 255), tracking=4)
 
-    q_font, q_lines, q_step = _fit_text_block(d3, "Who was your real Man of the Match?", "black", (38, 34, 30), 760, 2)
+    q_font, q_lines, q_step = _fit_text_block(d3, "Who was your real Man of the Match?", "black", (38, 34, 30), 780, 2)
     qy = outro_top + 102
     for ql in q_lines:
         qb = d3.textbbox((0, 0), ql, font=q_font)
         d3.text((center_x - (qb[2] - qb[0]) // 2, qy), ql, font=q_font, fill=(246, 248, 251, 255))
         qy += q_step
 
-    d3.line((132, outro_top + 230, 868, outro_top + 230), fill=(255, 255, 255, 30), width=1)
+    d3.line((136, outro_top + 234, 944, outro_top + 234), fill=(255, 255, 255, 30), width=1)
     for txt, y_off, fnt, col in (
-        ("Follow @matchwirenews", 268, load_font("bold", 38), (246, 248, 251, 255)),
-        ("Full match stats card on Telegram @matchwirenews", 342, load_font("medium", 24), (178, 192, 208, 255)),
-        ("Subscribe for daily football updates", 408, load_font("semibold", 28), (*accent, 255)),
+        ("Follow @matchwirenews", 272, load_font("bold", 38), (246, 248, 251, 255)),
+        ("Full match stats card on Telegram @matchwirenews", 346, load_font("medium", 24), (178, 192, 208, 255)),
+        ("Subscribe for daily football updates", 412, load_font("semibold", 28), (*accent, 255)),
     ):
         bb = d3.textbbox((0, 0), txt, font=fnt)
         d3.text((center_x - (bb[2] - bb[0]) // 2, outro_top + y_off), txt, font=fnt, fill=col)
