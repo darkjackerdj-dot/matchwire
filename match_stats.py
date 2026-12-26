@@ -204,9 +204,10 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
         stat_rows.append({"label": "Pass Accuracy", "home": f"{hp_pct}%", "away": f"{ap_pct}%", "h_num": float(hp_pct), "a_num": float(ap_pct)})
         stat_rows.append(_pair("wonCorners", "Corners"))
 
-    # Goal scorers
+    # Goal scorers + structured goal alerts (with minute, scorer, assist if present)
     home_goals, away_goals = [], []
-    for ke in summary.get("keyEvents", []):
+    goal_events = []
+    for idx_g, ke in enumerate(summary.get("keyEvents", [])):
         t_txt = ((ke.get("type") or {}).get("text") or "").lower()
         if not (ke.get("scoringPlay") or "goal" in t_txt):
             continue
@@ -217,12 +218,37 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
         scorer = ((parts[0].get("athlete") or {}).get("displayName")) if parts else ""
         if not scorer:
             continue
-        label = f"{scorer} {clk}".strip()
+        ev_text = str(ke.get("text") or "")
+        assist = ""
+        if "assisted by " in ev_text.lower():
+            idx_a = ev_text.lower().find("assisted by ")
+            assist = ev_text[idx_a + 12:].split(".")[0].split(" following ")[0].split(" with ")[0].strip(" ,")
+        is_pen = "penalty" in t_txt or "converts penalty" in ev_text.lower()
+        is_og = "own goal" in t_txt or "own goal" in ev_text.lower()
+        tag_extra = " (P)" if is_pen else (" (OG)" if is_og else "")
+        label = f"{scorer}{tag_extra} {clk}".strip()
         tid = str((ke.get("team") or {}).get("id", ""))
         if tid == home_id:
             home_goals.append(label)
+            scoring_team = home_info
         elif tid == away_id:
             away_goals.append(label)
+            scoring_team = away_info
+        else:
+            scoring_team = home_info
+
+        goal_events.append({
+            "uid": f"{event_id}:goal:{idx_g}:{clk}",
+            "event_id": str(event_id),
+            "league": league_name,
+            "minute": clk,
+            "scorer": f"{scorer}{tag_extra}",
+            "assist": assist,
+            "team": scoring_team,
+            "home": home_info,
+            "away": away_info,
+            "text": ev_text,
+        })
 
     # Player ratings, MOTM, and Underrated Performer
     all_rated = []
@@ -265,6 +291,19 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
 
     venue = ((summary.get("gameInfo") or {}).get("venue") or {}).get("fullName", "")
     match_date = comp.get("date", "")
+    st_type = (comp.get("status") or {}).get("type") or {}
+    status_state = st_type.get("state", "")
+    status_detail = st_type.get("shortDetail") or st_type.get("description") or ""
+    status_desc = (st_type.get("description") or "").lower()
+    is_halftime = (
+        status_state == "in"
+        and (
+            status_detail.upper() == "HT"
+            or "halftime" in status_desc
+            or any(((ke.get("type") or {}).get("text") or "").lower() == "halftime" for ke in summary.get("keyEvents", []))
+        )
+        and not any(((ke.get("type") or {}).get("text") or "").lower() == "start 2nd half" for ke in summary.get("keyEvents", []))
+    )
 
     return {
         "event_id": str(event_id),
@@ -272,10 +311,14 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
         "league": league_name,
         "venue": venue,
         "date": match_date,
+        "status_state": status_state,
+        "status_detail": status_detail,
+        "is_halftime": is_halftime,
         "home": home_info,
         "away": away_info,
         "home_goals": home_goals,
         "away_goals": away_goals,
+        "goal_events": goal_events,
         "stats": stat_rows,
         "motm": motm,
         "underrated": underrated,
@@ -283,33 +326,42 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
     }
 
 
-def fetch_recent_finished_matches(max_age_hours: float = 14.0) -> list[dict]:
-    """Poll major leagues for recently completed football matches (never ISL/minor tiers)."""
+def _collect_league_events(slug: str, include_yesterday: bool = True) -> list[dict]:
+    """Query default ESPN scoreboard + single date scoreboards (never hyphenated ranges which return 400)."""
     now = datetime.now(timezone.utc)
-    date_strs = [
-        now.strftime("%Y%m%d"),
-        (now - timedelta(days=1)).strftime("%Y%m%d"),
-    ]
-    date_param = f"{date_strs[1]}-{date_strs[0]}"
+    urls = [f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"]
+    urls.append(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={now.strftime('%Y%m%d')}")
+    if include_yesterday:
+        yest = (now - timedelta(days=1)).strftime("%Y%m%d")
+        urls.append(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={yest}")
 
-    results: list[dict] = []
-    seen_ids: set[str] = set()
-
-    for slug, league_name, marquee_only in BIG_LEAGUES:
+    events: list[dict] = []
+    seen: set[str] = set()
+    for u in urls:
         try:
-            sb = _get_json(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={date_param}")
+            sb = _get_json(u)
         except Exception:
             continue
-
         for ev in sb.get("events", []):
             eid = str(ev.get("id", ""))
-            if not eid or eid in seen_ids:
-                continue
+            if eid and eid not in seen:
+                seen.add(eid)
+                events.append(ev)
+    return events
+
+
+def fetch_recent_finished_matches(max_age_hours: float = 18.0) -> list[dict]:
+    """Poll major leagues for recently completed football matches (never ISL/minor tiers)."""
+    now = datetime.now(timezone.utc)
+    results: list[dict] = []
+
+    for slug, league_name, marquee_only in BIG_LEAGUES:
+        for ev in _collect_league_events(slug, include_yesterday=True):
+            eid = str(ev.get("id", ""))
             state = ((ev.get("status") or {}).get("type") or {}).get("state", "")
             if state != "post":
                 continue
 
-            # Age check
             raw_date = ev.get("date")
             if raw_date:
                 try:
@@ -326,12 +378,41 @@ def fetch_recent_finished_matches(max_age_hours: float = 14.0) -> list[dict]:
                 if not any(m in n for n in names for m in MARQUEE_TEAMS):
                     continue
 
-            seen_ids.add(eid)
             report = build_match_report(slug, league_name, eid)
             if report:
                 results.append(report)
 
+    results.sort(key=lambda m: m.get("date", ""), reverse=True)
     return results
+
+
+def fetch_live_match_updates() -> dict:
+    """Poll live major matches (`state == 'in'`) for live Goal alerts & Half-Time stats reports."""
+    goals: list[dict] = []
+    halftimes: list[dict] = []
+
+    for slug, league_name, marquee_only in BIG_LEAGUES:
+        for ev in _collect_league_events(slug, include_yesterday=False):
+            eid = str(ev.get("id", ""))
+            state = ((ev.get("status") or {}).get("type") or {}).get("state", "")
+            if state != "in":
+                continue
+
+            if marquee_only:
+                comp = (ev.get("competitions") or [{}])[0]
+                names = {((c.get("team") or {}).get("displayName") or "").lower() for c in comp.get("competitors", [])}
+                if not any(m in n for n in names for m in MARQUEE_TEAMS):
+                    continue
+
+            report = build_match_report(slug, league_name, eid)
+            if not report:
+                continue
+            for ge in report.get("goal_events", []):
+                goals.append(ge)
+            if report.get("is_halftime"):
+                halftimes.append(report)
+
+    return {"goals": goals, "halftimes": halftimes}
 
 
 def _rating_color(val: float) -> tuple[int, int, int, int]:
@@ -342,6 +423,25 @@ def _rating_color(val: float) -> tuple[int, int, int, int]:
     if val >= 6.8:
         return (224, 178, 62, 255)   # Gold solid
     return (148, 163, 184, 255)
+
+
+def _paste_bright_crest(canvas: Image.Image, crest_path: Path | None, cx: int, cy: int, size: int) -> Image.Image:
+    """Composite a club crest centered at (cx, cy) with subtle soft frost halo so dark navy crests pop clearly."""
+    from PIL import ImageOps
+    if not crest_path or not crest_path.exists():
+        return canvas
+    try:
+        c = ImageOps.contain(Image.open(crest_path).convert("RGBA"), (size, size), method=Image.Resampling.LANCZOS)
+    except Exception:
+        return canvas
+    r = size // 2 + 12
+    halo = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ImageDraw.Draw(halo).ellipse((cx - r, cy - r, cx + r, cy + r), fill=(226, 234, 245, 36))
+    halo = halo.filter(ImageFilter.GaussianBlur(14))
+    canvas = Image.alpha_composite(canvas, halo)
+    ImageDraw.Draw(canvas).ellipse((cx - r + 4, cy - r + 4, cx + r - 4, cy + r - 4), fill=(240, 245, 252, 24), outline=(255, 255, 255, 42), width=1)
+    canvas.alpha_composite(c, (cx - c.width // 2, cy - c.height // 2))
+    return canvas
 
 
 def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_match.png")) -> Path:
@@ -374,12 +474,8 @@ def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_
     h_crest = download_crest(match["home"]["logo"], Path("matchwire_home_crest.png"))
     a_crest = download_crest(match["away"]["logo"], Path("matchwire_away_crest.png"))
 
-    if h_crest:
-        hc = Image.open(h_crest).convert("RGBA").resize((138, 138), Image.Resampling.LANCZOS)
-        img.alpha_composite(hc, (150, 144))
-    if a_crest:
-        ac = Image.open(a_crest).convert("RGBA").resize((138, 138), Image.Resampling.LANCZOS)
-        img.alpha_composite(ac, (W - 150 - 138, 144))
+    img = _paste_bright_crest(img, h_crest, 219, 213, 132)
+    img = _paste_bright_crest(img, a_crest, W - 219, 213, 132)
     d = ImageDraw.Draw(img)
 
     score_txt = f"{match['home']['score']}  -  {match['away']['score']}"
@@ -555,4 +651,217 @@ def send_match_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id
 
     lines.append("")
     lines.append("📲 @matchwirenews")
+    return send_telegram_photo(card_path, "\n".join(lines), bot_token, chat_id)
+
+
+def render_goal_telegram_card(goal: dict, out_path: Path = Path("matchwire_tg_goal.png")) -> Path:
+    """Render a crisp 1080x960 Matchwire GOAL Alert graphic PNG for Telegram Status & Channel."""
+    from PIL import ImageOps
+
+    W, H = 1080, 960
+    img = Image.new("RGBA", (W, H), (8, 12, 19, 255))
+
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((140, -140, 940, 560), fill=(16, 185, 129, 55))
+    gd.ellipse((-80, 420, 420, 920), fill=(245, 158, 11, 35))
+    glow = glow.filter(ImageFilter.GaussianBlur(70))
+    img = Image.alpha_composite(img, glow)
+    d = ImageDraw.Draw(img)
+
+    # Top accent bar + Masthead
+    d.rectangle((0, 0, W, 6), fill=(16, 185, 129, 255))
+    d.rectangle((54, 42, 68, 56), fill=(220, 38, 38, 255))
+    d.text((84, 34), "MATCHWIRE", font=_font(FONT_BLACK, 26), fill=(246, 248, 251, 255))
+
+    lg_txt = f"{goal['league']}  •  LIVE GOAL"
+    lf = _font(FONT_COND, 22)
+    lb = d.textbbox((0, 0), lg_txt, font=lf)
+    lw = lb[2] - lb[0]
+    d.rounded_rectangle((W - 54 - lw - 34, 30, W - 54, 70), radius=8, fill=(14, 21, 33, 235), outline=(16, 185, 129, 175), width=1)
+    d.text((W - 54 - lw - 17, 38), lg_txt, font=lf, fill=(16, 185, 129, 255))
+
+    # Hero Goal Spotlight Box
+    d.rounded_rectangle((46, 102, W - 46, 565), radius=20, fill=(13, 20, 32, 238), outline=(16, 185, 129, 165), width=2)
+    d.rectangle((46, 102, W - 46, 108), fill=(16, 185, 129, 255))
+
+    # Giant GOAL! + Minute Pill
+    d.text((84, 138), "GOAL!", font=_font(FONT_BLACK, 84), fill=(16, 185, 129, 255))
+    m_txt = goal.get("minute") or "LIVE"
+    mf = _font(FONT_BLACK, 42)
+    mb = d.textbbox((0, 0), m_txt, font=mf)
+    mw = max(116, mb[2] - mb[0] + 44)
+    d.rounded_rectangle((W - 84 - mw, 146, W - 84, 222), radius=14, fill=(245, 158, 11, 255))
+    d.text((W - 84 - mw + (mw - (mb[2] - mb[0])) // 2, 160), m_txt, font=mf, fill=(7, 11, 17, 255))
+
+    # Scoring Club Crest + Scorer Name + Assist
+    team = goal["team"]
+    crest_path = download_crest(team.get("logo") or espn_crest_url(team["id"]), Path(f"matchwire_goal_team_{team['id']}.png"))
+    if crest_path and crest_path.exists():
+        img = _paste_bright_crest(img, crest_path, 161, 382, 142)
+        d = ImageDraw.Draw(img)
+
+    sx = 272 if crest_path and crest_path.exists() else 84
+    d.text((sx, 312), goal["scorer"][:24], font=_font(FONT_BLACK, 54), fill=(246, 248, 251, 255))
+    sub_line = f"{team['name']}"
+    if goal.get("assist"):
+        sub_line += f"  •  Assist: {goal['assist']}"
+    d.text((sx, 392), sub_line[:44], font=_font(FONT_SEMI, 29), fill=(182, 196, 214, 255))
+
+    # Live Scoreboard Card underneath
+    h = goal["home"]
+    a = goal["away"]
+    d.rounded_rectangle((46, 598, W - 46, 860), radius=18, fill=(13, 20, 32, 235), outline=(255, 255, 255, 36), width=1)
+    hc_p = download_crest(h.get("logo") or espn_crest_url(h["id"]), Path(f"matchwire_goal_h_{h['id']}.png"))
+    ac_p = download_crest(a.get("logo") or espn_crest_url(a["id"]), Path(f"matchwire_goal_a_{a['id']}.png"))
+    img = _paste_bright_crest(img, hc_p, 210, 695, 112)
+    img = _paste_bright_crest(img, ac_p, W - 210, 695, 112)
+
+    d = ImageDraw.Draw(img)
+    sc_txt = f"{h['score']}  -  {a['score']}"
+    sc_f = _font(FONT_BLACK, 82)
+    sb = d.textbbox((0, 0), sc_txt, font=sc_f)
+    d.text((W // 2 - (sb[2] - sb[0]) // 2, 650), sc_txt, font=sc_f, fill=(248, 250, 252, 255))
+
+    tf = _font(FONT_BOLD, 28)
+    for nm, cx in ((h["short"], 210), (a["short"], W - 210)):
+        nb = d.textbbox((0, 0), nm[:15], font=tf)
+        d.text((cx - (nb[2] - nb[0]) // 2, 782), nm[:15], font=tf, fill=(228, 236, 245, 255))
+
+    # Footer
+    d.text((54, 898), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
+    cb = d.textbbox((0, 0), "@matchwirenews", font=_font(FONT_BOLD, 22))
+    d.text((W - 54 - (cb[2] - cb[0]), 896), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
+
+    img.convert("RGB").save(out_path, "PNG")
+    return out_path
+
+
+def render_halftime_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_ht.png")) -> Path:
+    """Render a crisp 1080x1140 Matchwire HALF TIME Stats Graphic PNG for Telegram."""
+    from PIL import ImageOps
+
+    W, H = 1080, 1140
+    img = Image.new("RGBA", (W, H), (8, 12, 19, 255))
+
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((140, -140, 940, 520), fill=(245, 158, 11, 45))
+    gd.ellipse((160, 560, 920, 1140), fill=(16, 185, 129, 32))
+    glow = glow.filter(ImageFilter.GaussianBlur(70))
+    img = Image.alpha_composite(img, glow)
+    d = ImageDraw.Draw(img)
+
+    d.rectangle((0, 0, W, 6), fill=(245, 158, 11, 255))
+    d.rectangle((54, 42, 68, 56), fill=(220, 38, 38, 255))
+    d.text((84, 34), "MATCHWIRE", font=_font(FONT_BLACK, 26), fill=(246, 248, 251, 255))
+
+    lg_txt = f"{match['league']}  •  HALF TIME"
+    lf = _font(FONT_COND, 22)
+    lb = d.textbbox((0, 0), lg_txt, font=lf)
+    lw = lb[2] - lb[0]
+    d.rounded_rectangle((W - 54 - lw - 34, 30, W - 54, 70), radius=8, fill=(14, 21, 33, 235), outline=(245, 158, 11, 175), width=1)
+    d.text((W - 54 - lw - 17, 38), lg_txt, font=lf, fill=(245, 158, 11, 255))
+
+    # Scoreboard Card
+    h = match["home"]
+    a = match["away"]
+    d.rounded_rectangle((46, 102, W - 46, 430), radius=20, fill=(13, 20, 32, 235), outline=(255, 255, 255, 36), width=1)
+    hc_p = download_crest(h.get("logo") or espn_crest_url(h["id"]), Path(f"matchwire_ht_h_{h['id']}.png"))
+    ac_p = download_crest(a.get("logo") or espn_crest_url(a["id"]), Path(f"matchwire_ht_a_{a['id']}.png"))
+    img = _paste_bright_crest(img, hc_p, 220, 208, 128)
+    img = _paste_bright_crest(img, ac_p, W - 220, 208, 128)
+
+    d = ImageDraw.Draw(img)
+    sc_txt = f"{h['score']}  -  {a['score']}"
+    sc_f = _font(FONT_BLACK, 88)
+    sb = d.textbbox((0, 0), sc_txt, font=sc_f)
+    d.text((W // 2 - (sb[2] - sb[0]) // 2, 162), sc_txt, font=sc_f, fill=(248, 250, 252, 255))
+
+    tf = _font(FONT_BOLD, 30)
+    for nm, cx in ((h["short"], 220), (a["short"], W - 220)):
+        nb = d.textbbox((0, 0), nm[:15], font=tf)
+        d.text((cx - (nb[2] - nb[0]) // 2, 300), nm[:15], font=tf, fill=(244, 247, 251, 255))
+
+    d.line((82, 355, W - 82, 355), fill=(255, 255, 255, 26), width=1)
+    gf = _font(FONT_MED, 22)
+    hg_txt = ", ".join(match["home_goals"][:3]) if match.get("home_goals") else "No goals"
+    ag_txt = ", ".join(match["away_goals"][:3]) if match.get("away_goals") else "No goals"
+    d.text((82, 376), hg_txt[:42], font=gf, fill=(195, 210, 225, 255))
+    ab = d.textbbox((0, 0), ag_txt[:42], font=gf)
+    d.text((W - 82 - (ab[2] - ab[0]), 376), ag_txt[:42], font=gf, fill=(195, 210, 225, 255))
+
+    # Half-Time Stats Bars
+    d.rounded_rectangle((46, 458, W - 46, 1048), radius=18, fill=(13, 20, 32, 232), outline=(255, 255, 255, 34), width=1)
+    d.text((82, 488), "HALF TIME STATS", font=_font(FONT_COND, 22), fill=(245, 158, 11, 255))
+
+    sy = 545
+    sf_num = _font(FONT_BLACK, 28)
+    sf_lbl = _font(FONT_SEMI, 23)
+    for row in (match.get("stats") or [])[:5]:
+        d.text((82, sy), str(row["home"]), font=sf_num, fill=(244, 247, 251, 255))
+        ab = d.textbbox((0, 0), str(row["away"]), font=sf_num)
+        d.text((W - 82 - (ab[2] - ab[0]), sy), str(row["away"]), font=sf_num, fill=(244, 247, 251, 255))
+        lb = d.textbbox((0, 0), row["label"], font=sf_lbl)
+        d.text((W // 2 - (lb[2] - lb[0]) // 2, sy + 2), row["label"], font=sf_lbl, fill=(182, 196, 212, 255))
+
+        bx0, bx1, by = 82, W - 82, sy + 42
+        bw = bx1 - bx0
+        tot = max(row["h_num"] + row["a_num"], 1.0)
+        hw = int(bw * (row["h_num"] / tot))
+        hw = max(18, min(bw - 18, hw))
+        d.rounded_rectangle((bx0, by, bx1, by + 13), radius=6, fill=(24, 34, 48, 255))
+        d.rounded_rectangle((bx0, by, bx0 + hw - 3, by + 13), radius=6, fill=(16, 185, 129, 255))
+        d.rounded_rectangle((bx0 + hw + 3, by, bx1, by + 13), radius=6, fill=(56, 189, 248, 255))
+        sy += 96
+
+    # Footer
+    d.text((54, 1082), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
+    cb = d.textbbox((0, 0), "@matchwirenews", font=_font(FONT_BOLD, 22))
+    d.text((W - 54 - (cb[2] - cb[0]), 1080), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
+
+    img.convert("RGB").save(out_path, "PNG")
+    return out_path
+
+
+def send_goal_to_telegram(goal: dict, card_path: Path, bot_token: str, chat_id: str = "@matchwirenews") -> bool:
+    """Send live Goal Alert graphic + caption to Telegram."""
+    if not bot_token or not card_path.exists():
+        return False
+    h, a = goal["home"], goal["away"]
+    lines = [
+        f"🚨 <b>GOAL!  {goal['league']} ({goal.get('minute') or 'LIVE'})</b>",
+        "",
+        f"⚽ <b>{goal['scorer']}</b> ({goal['team']['short']})",
+    ]
+    if goal.get("assist"):
+        lines.append(f"🎯 Assist: <b>{goal['assist']}</b>")
+    lines.extend([
+        "",
+        f"📊 <b>{h['name']} {h['score']} - {a['score']} {a['name']}</b>",
+        "",
+        "📲 @matchwirenews",
+    ])
+    return send_telegram_photo(card_path, "\n".join(lines), bot_token, chat_id)
+
+
+def send_halftime_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id: str = "@matchwirenews") -> bool:
+    """Send Half-Time Match Stats card + caption to Telegram."""
+    if not bot_token or not card_path.exists():
+        return False
+    h, a = match["home"], match["away"]
+    lines = [
+        f"⏸️ <b>{match['league']} — HALF TIME</b>",
+        "",
+        f"<b>{h['name']} {h['score']} - {a['score']} {a['name']}</b>",
+    ]
+    if match.get("home_goals"):
+        lines.append(f"🥅 {h['abbr']}: {', '.join(match['home_goals'][:4])}")
+    if match.get("away_goals"):
+        lines.append(f"🥅 {a['abbr']}: {', '.join(match['away_goals'][:4])}")
+    if match.get("stats"):
+        lines.extend(["", "📊 <b>Half-Time Stats:</b>"])
+        for s in match["stats"][:3]:
+            lines.append(f"• {s['label']}: <b>{s['home']}</b> vs <b>{s['away']}</b>")
+    lines.extend(["", "📲 @matchwirenews"])
     return send_telegram_photo(card_path, "\n".join(lines), bot_token, chat_id)

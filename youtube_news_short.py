@@ -1045,7 +1045,7 @@ def create_beat_huds(article: dict) -> list[dict]:
                     alpha = 255
                 df.line((0, y, WIDTH, y), fill=(7, 11, 17, alpha))
 
-            _draw_masthead(df, source, accent)
+            _draw_masthead(df, badge, accent)
             frame_path = Path(f"matchwire_hud_{idx}_frame.png")
             frame_img.save(frame_path)
 
@@ -1088,7 +1088,7 @@ def create_beat_huds(article: dict) -> list[dict]:
             dc.line((54, bar_y1, 962, bar_y1), fill=(255, 255, 255, 32), width=1)
 
             dc.text((74, bar_y0 + 15), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
-            dc.text((258, bar_y0 + 16), f"{badge}   |   SOURCE: {source}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+            dc.text((258, bar_y0 + 16), f"{badge}  |  BREAKING NEWS", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
             card_path = Path(f"matchwire_hud_{idx}_card.png")
             card.save(card_path)
@@ -1159,7 +1159,7 @@ def create_beat_huds(article: dict) -> list[dict]:
             # Clean editorial attribution line at panel bottom
             footer_y = card_bottom - 52
             dc.line((90, footer_y - 16, 926, footer_y - 16), fill=(255, 255, 255, 22), width=1)
-            dc.text((90, footer_y), f"MATCHWIRE  |  {source}", font=load_font("condensed", 20), fill=(158, 172, 190, 255))
+            dc.text((90, footer_y), "MATCHWIRE", font=load_font("condensed", 20), fill=(158, 172, 190, 255))
 
             card_path = Path(f"matchwire_hud_{idx}_card.png")
             card.save(card_path)
@@ -1209,7 +1209,7 @@ def create_beat_huds(article: dict) -> list[dict]:
 
             for txt, y_off, fnt, col in (
                 ("Follow @matchwirenews", 272, load_font("bold", 38), (246, 248, 251, 255)),
-                (f"Full story link in description  |  {source}", 346, load_font("medium", 25), (178, 192, 208, 255)),
+                ("Full story link in description", 346, load_font("medium", 25), (178, 192, 208, 255)),
                 ("Subscribe for daily football updates", 412, load_font("semibold", 28), (*accent, 255)),
             ):
                 bb = d3.textbbox((0, 0), txt, font=fnt)
@@ -1802,15 +1802,16 @@ def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_t
     d = ImageDraw.Draw(canvas)
     d.rectangle((0, 0, W, 5), fill=(*accent, 255))
 
-    # Masthead: red live square + MATCHWIRE + source pill
+    # Masthead: red live square + MATCHWIRE + category pill (never expose raw feed source)
     d.rectangle((54, 46, 66, 58), fill=(220, 38, 38, 255))
     _draw_tracked_text(d, (80, 38), "MATCHWIRE", load_font("black", 24), (246, 248, 251, 255), tracking=4)
 
     tag_f = load_font("condensed", 21)
-    tb = d.textbbox((0, 0), source, font=tag_f)
+    pill_txt = badge.upper()
+    tb = d.textbbox((0, 0), pill_txt, font=tag_f)
     tw = tb[2] - tb[0]
     d.rounded_rectangle((W - 54 - tw - 30, 34, W - 54, 72), radius=6, fill=(10, 15, 24, 210), outline=(255, 255, 255, 45), width=1)
-    d.text((W - 54 - tw - 15, 41), source, font=tag_f, fill=(210, 220, 232, 255))
+    d.text((W - 54 - tw - 15, 41), pill_txt, font=tag_f, fill=(210, 220, 232, 255))
 
     # Optional club crest medallion cleanly integrated on top-right fade
     story_assets = enriched.get("_story_assets") or {}
@@ -1839,7 +1840,7 @@ def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_t
     summary_text = " ".join(bullets[:2]).strip() if bullets else clean_text(enriched.get("summary", ""))
     if not summary_text or summary_text.lower() == title.lower():
         paragraphs = enriched.get("paragraphs") or []
-        summary_text = paragraphs[0] if paragraphs else "Latest verified update from Matchwire Football News Desk."
+        summary_text = paragraphs[0] if paragraphs else "Latest verified update from Matchwire."
     if len(summary_text) > 250:
         summary_text = summary_text[:247].rsplit(" ", 1)[0] + "..."
 

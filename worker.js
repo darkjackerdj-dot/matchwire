@@ -640,8 +640,7 @@ async function sendArticle(env, chatId, article) {
   const details = await fetchArticleStoryDetails(article);
   const safeUrl = escapeHtml(article.link);
   const footer =
-    `📡 <b>${escapeHtml(article.source)}</b>  •  📺 <a href="https://www.youtube.com/@matchwirenews-m1z">Watch Shorts</a>\n` +
-    `🔗 <a href="${safeUrl}">Read Full Story →</a>`;
+    `📺 <a href="https://www.youtube.com/@matchwirenews-m1z">Watch Shorts</a>  •  🔗 <a href="${safeUrl}">Read Full Story →</a>`;
 
   const leadText = details.lead ? clipText(details.lead, 240) : "";
   const bulletTexts = (details.bullets || [])
@@ -1448,6 +1447,73 @@ Use /stop to stop updates.`,
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(processNews(env));
+    ctx.waitUntil((async () => {
+      await checkLiveMatchTrigger(env);
+
+      const now = Date.now();
+      const lastNewsRaw = await env.MATCHWIRE_KV.get("last_news_check_at");
+      const lastNewsTs = lastNewsRaw ? Number(lastNewsRaw) : 0;
+      if (!Number.isFinite(lastNewsTs) || now - lastNewsTs >= 8 * 60 * 1000) {
+        await env.MATCHWIRE_KV.put("last_news_check_at", String(now));
+        await processNews(env);
+      }
+    })());
   },
 };
+
+async function checkLiveMatchTrigger(env) {
+  if (!env.GITHUB_WORKFLOW_TOKEN) return;
+  const leagues = [
+    "eng.1",
+    "esp.1",
+    "uefa.champions",
+    "uefa.europa",
+    "ita.1",
+    "ger.1",
+    "fra.1",
+    "ksa.1",
+    "usa.1",
+  ];
+
+  const sigParts = [];
+  await Promise.all(
+    leagues.map(async (slug) => {
+      try {
+        const res = await fetch(
+          `https://site.api.espn.com/apis/site/v2/sports/soccer/${slug}/scoreboard`,
+          { headers: { "User-Agent": "Matchwire/1.0" } }
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        for (const ev of data.events || []) {
+          const st = (ev.status && ev.status.type) || {};
+          if (st.state !== "in" && st.state !== "post") continue;
+          const comp = (ev.competitions && ev.competitions[0]) || {};
+          const comps = comp.competitors || [];
+          const h = comps.find((c) => c.homeAway === "home") || comps[0] || {};
+          const a = comps.find((c) => c.homeAway === "away") || comps[1] || {};
+          const phase =
+            st.state === "post"
+              ? "FT"
+              : (st.shortDetail || "").toUpperCase() === "HT" ||
+                String(st.description || "").toLowerCase().includes("halftime")
+              ? "HT"
+              : "IN";
+          if (phase === "IN" || phase === "HT" || phase === "FT") {
+            sigParts.push(`${ev.id}:${phase}:${h.score || 0}-${a.score || 0}`);
+          }
+        }
+      } catch {}
+    })
+  );
+
+  if (sigParts.length === 0) return;
+  sigParts.sort();
+  const nextSig = sigParts.join("|");
+  const prevSig = await env.MATCHWIRE_KV.get("last_match_sig");
+  if (nextSig !== prevSig) {
+    await env.MATCHWIRE_KV.put("last_match_sig", nextSig);
+    await triggerGitHubYouTubeWorkflow(env, 1, 1);
+    console.log(`Live/finished match state change triggered Actions: ${nextSig}`);
+  }
+}

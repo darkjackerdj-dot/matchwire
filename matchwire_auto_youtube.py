@@ -31,8 +31,13 @@ from news_filter import (
     save_seen_events,
 )
 from match_stats import (
+    fetch_live_match_updates,
     fetch_recent_finished_matches,
+    render_goal_telegram_card,
+    render_halftime_telegram_card,
     render_match_telegram_card,
+    send_goal_to_telegram,
+    send_halftime_to_telegram,
     send_match_to_telegram,
     send_telegram_photo,
 )
@@ -47,6 +52,8 @@ EVENTS_SEEN_FILE = BASE_DIR / "youtube_seen_events.json"
 MATCH_SEEN_FILE = BASE_DIR / "match_seen.json"
 MATCH_JSON_FILE = BASE_DIR / "matchwire_match.json"
 MATCH_CARD_FILE = BASE_DIR / "matchwire_tg_match.png"
+GOAL_CARD_FILE = BASE_DIR / "matchwire_tg_goal.png"
+HT_CARD_FILE = BASE_DIR / "matchwire_tg_ht.png"
 TG_NEWS_CARD_FILE = BASE_DIR / "matchwire_tg_news.png"
 METADATA_FILE = BASE_DIR / "matchwire_latest.json"
 MAX_STORIES_PER_RUN = 5
@@ -217,7 +224,6 @@ def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str]]:
         f"⚽ MATCHWIRE — {badge}\n\n"
         f"📰 {title}\n\n"
         f"{highlights_block}"
-        f"🌐 Source: {source}\n"
         f"🔗 Full story: {link}\n\n"
         "📲 Follow Matchwire for main football news:\n"
         "@matchwirenews\n\n"
@@ -368,13 +374,68 @@ def _get_telegram_bot_token() -> str:
     return ""
 
 
-def process_finished_matches(max_per_run: int = 1) -> None:
-    """Fetch major finished matches (no ISL/minor tiers), render 433 Short + Telegram card."""
+def process_live_match_updates() -> None:
+    """Poll live major matches for instant GOAL alerts and HALF TIME stats cards."""
+    bot_token = _get_telegram_bot_token()
+    if not bot_token:
+        return
+
     seen_matches = _load_json_list(MATCH_SEEN_FILE)
     try:
-        matches = fetch_recent_finished_matches(max_age_hours=14.0)
+        live_data = fetch_live_match_updates()
     except Exception as exc:
-        log(f"⚠️ Match centre poll failed: {exc}")
+        log(f"⚠️ Live match poll failed: {exc}")
+        return
+
+    subscribers = fetch_bot_subscribers()
+    changed = False
+
+    # 1. Live Goal Alerts
+    for goal in live_data.get("goals", []):
+        uid = goal.get("uid")
+        if not uid or uid in seen_matches:
+            continue
+        try:
+            card_path = render_goal_telegram_card(goal, GOAL_CARD_FILE)
+            ok = send_goal_to_telegram(goal, card_path, bot_token, "@matchwirenews")
+            log(f"⚽ Live GOAL card sent={ok}: {goal['scorer']} ({goal['team']['short']} {goal.get('minute', '')})")
+            for sub_id in subscribers:
+                send_goal_to_telegram(goal, card_path, bot_token, str(sub_id))
+            if ok:
+                seen_matches.append(uid)
+                changed = True
+        except Exception as exc:
+            log(f"⚠️ Live goal send error: {exc}")
+
+    # 2. Half-Time Stats Reports
+    for ht in live_data.get("halftimes", []):
+        ht_uid = f"ht:{ht['event_id']}"
+        if ht_uid in seen_matches:
+            continue
+        try:
+            card_path = render_halftime_telegram_card(ht, HT_CARD_FILE)
+            ok = send_halftime_to_telegram(ht, card_path, bot_token, "@matchwirenews")
+            h, a = ht["home"], ht["away"]
+            log(f"⏸️ Half-Time stats card sent={ok}: {h['short']} {h['score']}-{a['score']} {a['short']}")
+            for sub_id in subscribers:
+                send_halftime_to_telegram(ht, card_path, bot_token, str(sub_id))
+            if ok:
+                seen_matches.append(ht_uid)
+                changed = True
+        except Exception as exc:
+            log(f"⚠️ Half-Time send error: {exc}")
+
+    if changed:
+        _save_json_list(MATCH_SEEN_FILE, seen_matches[-400:])
+
+
+def process_finished_matches(max_per_run: int = 3) -> None:
+    """Fetch major finished matches (no ISL/minor tiers), render Matchwire Short + Telegram card."""
+    seen_matches = _load_json_list(MATCH_SEEN_FILE)
+    try:
+        matches = fetch_recent_finished_matches(max_age_hours=18.0)
+    except Exception as exc:
+        log(f"⚠️ Match stats poll failed: {exc}")
         return
 
     pending = [m for m in matches if m.get("event_id") and m["event_id"] not in seen_matches]
@@ -383,6 +444,7 @@ def process_finished_matches(max_per_run: int = 1) -> None:
         return
 
     bot_token = _get_telegram_bot_token()
+    subscribers = fetch_bot_subscribers() if bot_token else []
     processed = 0
     for match in pending:
         if processed >= max_per_run:
@@ -405,7 +467,7 @@ def process_finished_matches(max_per_run: int = 1) -> None:
 
         METADATA_FILE.write_text(json.dumps({
             "title": headline,
-            "source": f"ESPN / {league}",
+            "source": "Matchwire",
             "link": "https://www.youtube.com/@matchwirenews-m1z",
             "summary": f"Full Time: {home['short']} {home['score']} - {away['score']} {away['short']}",
             "bullets": bullets,
@@ -422,7 +484,7 @@ def process_finished_matches(max_per_run: int = 1) -> None:
 
         match_story = {
             "title": headline,
-            "source": league,
+            "source": "Matchwire",
             "link": "https://www.youtube.com/@matchwirenews-m1z",
         }
         youtube_url = None
@@ -449,7 +511,7 @@ def process_finished_matches(max_per_run: int = 1) -> None:
                 card_path = render_match_telegram_card(match, MATCH_CARD_FILE)
                 sent_tg = send_match_to_telegram(match, card_path, bot_token, "@matchwirenews", youtube_url=youtube_url)
                 log(f"📲 Telegram match card sent={sent_tg} (event={eid})")
-                for sub_id in fetch_bot_subscribers():
+                for sub_id in subscribers:
                     send_match_to_telegram(match, card_path, bot_token, str(sub_id), youtube_url=youtube_url)
             except Exception as exc:
                 log(f"⚠️ Telegram match card send error: {exc}")
@@ -458,7 +520,7 @@ def process_finished_matches(max_per_run: int = 1) -> None:
 
         if youtube_url or quota_blocked:
             seen_matches.append(eid)
-            _save_json_list(MATCH_SEEN_FILE, seen_matches[-300:])
+            _save_json_list(MATCH_SEEN_FILE, seen_matches[-400:])
             processed += 1
 
 
@@ -522,7 +584,7 @@ def send_news_to_telegram(story: dict, youtube_url: str | None = None, chat_id: 
         lines.append(f"🎬 <a href=\"{html.escape(youtube_url)}\">Watch Video Short on YouTube</a>")
     else:
         lines.append("📺 <a href=\"https://www.youtube.com/@matchwirenews-m1z\">Matchwire YouTube Shorts</a>")
-    lines.append(f"📡 <b>{html.escape(source)}</b>  •  🔗 <a href=\"{html.escape(link)}\">Read Full Story →</a>")
+    lines.append(f"🔗 <a href=\"{html.escape(link)}\">Read Full Story →</a>")
     lines.append("📲 @matchwirenews")
 
     caption = "\n".join(lines)
@@ -552,10 +614,15 @@ def main() -> None:
         log("MATCHWIRE AUTO YOUTUBE STARTED" + (" (ONCE)" if once_mode else ""))
         log("=================================")
 
+        if once_mode:
+            process_live_match_updates()
+
         idle_announced = False
         stories_processed = 0
 
         while True:
+            if not once_mode:
+                process_live_match_updates()
             if once_mode and stories_processed >= MAX_STORIES_PER_RUN:
                 process_finished_matches()
                 log(f"✅ Reached per-run cap ({MAX_STORIES_PER_RUN}); remaining items run next cycle.")
