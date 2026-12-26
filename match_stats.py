@@ -1,9 +1,11 @@
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,21 +18,40 @@ HEADERS = {
     "Accept": "application/json,image/*,*/*",
 }
 
-BIG_LEAGUES: tuple[tuple[str, str, bool], ...] = (
-    ("eng.1", "PREMIER LEAGUE", False),
-    ("esp.1", "LA LIGA", False),
-    ("uefa.champions", "CHAMPIONS LEAGUE", False),
-    ("uefa.europa", "EUROPA LEAGUE", False),
-    ("ita.1", "SERIE A", False),
-    ("ger.1", "BUNDESLIGA", False),
-    ("fra.1", "LIGUE 1", False),
-    ("eng.fa", "FA CUP", False),
-    ("eng.league_cup", "CARABAO CUP", False),
-    ("fifa.world", "WORLD CUP", False),
-    ("uefa.euro", "UEFA EURO", False),
-    ("conmebol.america", "COPA AMERICA", False),
-    ("ksa.1", "SAUDI PRO LEAGUE", True),
-    ("usa.1", "MLS", True),
+BIG_LEAGUES: tuple[tuple[str, str, int], ...] = (
+    # (espn_slug, display_name, youtube_priority: 3=top, 2=major, 1=global)
+    ("eng.1", "PREMIER LEAGUE", 3),
+    ("esp.1", "LA LIGA", 3),
+    ("uefa.champions", "CHAMPIONS LEAGUE", 3),
+    ("ita.1", "SERIE A", 3),
+    ("ger.1", "BUNDESLIGA", 3),
+    ("fra.1", "LIGUE 1", 3),
+    ("fifa.world", "WORLD CUP", 3),
+    ("uefa.euro", "UEFA EURO", 3),
+    ("conmebol.america", "COPA AMERICA", 3),
+    ("uefa.europa", "EUROPA LEAGUE", 3),
+    ("uefa.nations", "NATIONS LEAGUE", 3),
+    ("fifa.cwc", "CLUB WORLD CUP", 3),
+    ("eng.fa", "FA CUP", 3),
+    ("eng.league_cup", "CARABAO CUP", 2),
+    ("esp.copa_del_rey", "COPA DEL REY", 2),
+    ("ita.coppa_italia", "COPPA ITALIA", 2),
+    ("ger.dfb_pokal", "DFB-POKAL", 2),
+    ("fra.coupe_de_france", "COUPE DE FRANCE", 2),
+    ("uefa.europa.conf", "CONFERENCE LEAGUE", 2),
+    ("caf.nations", "AFCON", 2),
+    ("ksa.1", "SAUDI PRO LEAGUE", 2),
+    ("usa.1", "MLS", 2),
+    ("ned.1", "EREDIVISIE", 2),
+    ("por.1", "PRIMEIRA LIGA", 2),
+    ("bra.1", "BRASILEIRAO", 2),
+    ("arg.1", "LIGA PROFESIONAL", 2),
+    ("eng.2", "CHAMPIONSHIP", 1),
+    ("esp.2", "LALIGA 2", 1),
+    ("tur.1", "SUPER LIG", 1),
+    ("sco.1", "SCOTTISH PREMIERSHIP", 1),
+    ("bel.1", "BELGIAN PRO LEAGUE", 1),
+    ("mex.1", "LIGA MX", 1),
 )
 
 MARQUEE_TEAMS = {"al nassr", "al hilal", "inter miami", "inter miami cf"}
@@ -206,8 +227,9 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
         stat_rows.append({"label": "Pass Accuracy", "home": f"{hp_pct}%", "away": f"{ap_pct}%", "h_num": float(hp_pct), "a_num": float(ap_pct)})
         stat_rows.append(_pair("wonCorners", "Corners"))
 
-    # Goal scorers + structured goal alerts (with minute, scorer, assist if present)
+    # Goal scorers + structured goal & assist alerts
     home_goals, away_goals = [], []
+    home_goal_rows, away_goal_rows = [], []
     goal_events = []
     for idx_g, ke in enumerate(summary.get("keyEvents", [])):
         t_txt = ((ke.get("type") or {}).get("text") or "").lower()
@@ -218,23 +240,40 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
         clk = (ke.get("clock") or {}).get("displayValue", "")
         parts = ke.get("participants") or []
         scorer = ((parts[0].get("athlete") or {}).get("displayName")) if parts else ""
+        ev_text = str(ke.get("text") or "")
+        if not scorer and "own goal by " in ev_text.lower():
+            m_og = re.search(r"own goal by\s+([^.,;]+)", ev_text, re.I)
+            if m_og:
+                scorer = m_og.group(1).strip()
         if not scorer:
             continue
-        ev_text = str(ke.get("text") or "")
+
         assist = ""
-        if "assisted by " in ev_text.lower():
-            idx_a = ev_text.lower().find("assisted by ")
-            assist = ev_text[idx_a + 12:].split(".")[0].split(" following ")[0].split(" with ")[0].strip(" ,")
+        m_asst = re.search(
+            r"assisted by\s+([^.,;]+?)(?:\s+(?:with|following|after|from|via|by)\b|\.|,|$)",
+            ev_text,
+            re.I,
+        )
+        if m_asst:
+            assist = m_asst.group(1).strip(" ,.")
+
         is_pen = "penalty" in t_txt or "converts penalty" in ev_text.lower()
         is_og = "own goal" in t_txt or "own goal" in ev_text.lower()
         tag_extra = " (P)" if is_pen else (" (OG)" if is_og else "")
-        label = f"{scorer}{tag_extra} {clk}".strip()
+        scorer_disp = f"{scorer}{tag_extra}"
+        label = f"{scorer_disp} {clk}".strip()
+        if assist:
+            label = f"{label} (Asst: {assist})"
+
+        row_obj = {"scorer": scorer_disp, "minute": clk, "assist": assist}
         tid = str((ke.get("team") or {}).get("id", ""))
         if tid == home_id:
             home_goals.append(label)
+            home_goal_rows.append(row_obj)
             scoring_team = home_info
         elif tid == away_id:
             away_goals.append(label)
+            away_goal_rows.append(row_obj)
             scoring_team = away_info
         else:
             scoring_team = home_info
@@ -244,7 +283,7 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
             "event_id": str(event_id),
             "league": league_name,
             "minute": clk,
-            "scorer": f"{scorer}{tag_extra}",
+            "scorer": scorer_disp,
             "assist": assist,
             "team": scoring_team,
             "home": home_info,
@@ -320,6 +359,8 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
         "away": away_info,
         "home_goals": home_goals,
         "away_goals": away_goals,
+        "home_goal_rows": home_goal_rows,
+        "away_goal_rows": away_goal_rows,
         "goal_events": goal_events,
         "stats": stat_rows,
         "motm": motm,
@@ -353,66 +394,87 @@ def _collect_league_events(slug: str, include_yesterday: bool = True) -> list[di
 
 
 def fetch_recent_finished_matches(max_age_hours: float = 18.0) -> list[dict]:
-    """Poll major leagues for recently completed football matches (never ISL/minor tiers)."""
+    """Concurrently poll all global leagues & cups for recently completed football matches."""
     now = datetime.now(timezone.utc)
-    results: list[dict] = []
+    candidates: list[tuple[int, str, str, str, str]] = []
 
-    for slug, league_name, marquee_only in BIG_LEAGUES:
+    def _scan(item):
+        slug, league_name, prio = item
+        out = []
         for ev in _collect_league_events(slug, include_yesterday=True):
             eid = str(ev.get("id", ""))
             state = ((ev.get("status") or {}).get("type") or {}).get("state", "")
             if state != "post":
                 continue
-
-            raw_date = ev.get("date")
+            raw_date = ev.get("date") or ""
             if raw_date:
                 try:
                     dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
-                    age_h = (now - dt).total_seconds() / 3600.0
-                    if age_h > max_age_hours:
+                    if (now - dt).total_seconds() / 3600.0 > max_age_hours:
                         continue
                 except Exception:
                     pass
+            out.append((prio, raw_date, slug, league_name, eid))
+        return out
 
-            if marquee_only:
-                comp = (ev.get("competitions") or [{}])[0]
-                names = {((c.get("team") or {}).get("displayName") or "").lower() for c in comp.get("competitors", [])}
-                if not any(m in n for n in names for m in MARQUEE_TEAMS):
-                    continue
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        futs = [pool.submit(_scan, item) for item in BIG_LEAGUES]
+        for fut in as_completed(futs):
+            try:
+                candidates.extend(fut.result())
+            except Exception:
+                pass
 
-            report = build_match_report(slug, league_name, eid)
-            if report:
-                results.append(report)
-
-    results.sort(key=lambda m: m.get("date", ""), reverse=True)
+    # Prioritize top-tier leagues & newest matches first
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    seen_eids: set[str] = set()
+    results: list[dict] = []
+    for prio, raw_date, slug, league_name, eid in candidates:
+        if eid in seen_eids:
+            continue
+        seen_eids.add(eid)
+        report = build_match_report(slug, league_name, eid)
+        if report:
+            report["league_priority"] = prio
+            results.append(report)
     return results
 
 
 def fetch_live_match_updates() -> dict:
-    """Poll live major matches (`state == 'in'`) for live Goal alerts & Half-Time stats reports."""
-    goals: list[dict] = []
-    halftimes: list[dict] = []
+    """Concurrently poll live global matches (`state == 'in'`) for live Goal alerts & Half-Time stats reports."""
+    live_refs: list[tuple[str, str, str]] = []
 
-    for slug, league_name, marquee_only in BIG_LEAGUES:
+    def _scan_live(item):
+        slug, league_name, _ = item
+        out = []
         for ev in _collect_league_events(slug, include_yesterday=False):
             eid = str(ev.get("id", ""))
             state = ((ev.get("status") or {}).get("type") or {}).get("state", "")
-            if state != "in":
-                continue
+            if state == "in":
+                out.append((slug, league_name, eid))
+        return out
 
-            if marquee_only:
-                comp = (ev.get("competitions") or [{}])[0]
-                names = {((c.get("team") or {}).get("displayName") or "").lower() for c in comp.get("competitors", [])}
-                if not any(m in n for n in names for m in MARQUEE_TEAMS):
-                    continue
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        for fut in as_completed([pool.submit(_scan_live, item) for item in BIG_LEAGUES]):
+            try:
+                live_refs.extend(fut.result())
+            except Exception:
+                pass
 
-            report = build_match_report(slug, league_name, eid)
-            if not report:
-                continue
-            for ge in report.get("goal_events", []):
-                goals.append(ge)
-            if report.get("is_halftime"):
-                halftimes.append(report)
+    goals: list[dict] = []
+    halftimes: list[dict] = []
+    seen_eids: set[str] = set()
+    for slug, league_name, eid in live_refs:
+        if eid in seen_eids:
+            continue
+        seen_eids.add(eid)
+        report = build_match_report(slug, league_name, eid)
+        if not report:
+            continue
+        for ge in report.get("goal_events", []):
+            goals.append(ge)
+        if report.get("is_halftime"):
+            halftimes.append(report)
 
     return {"goals": goals, "halftimes": halftimes}
 
@@ -447,68 +509,103 @@ def _paste_bright_crest(canvas: Image.Image, crest_path: Path | None, cx: int, c
 
 
 def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_match.png")) -> Path:
-    """Render a crisp 1080x1350 (4:5) 433 / OneFootball style match graphic PNG for Telegram."""
-    W, H = 1080, 1350
+    """Render a crisp 1080x1480 Matchwire Full-Time Stats, Goals/Assists, MOTM & Ratings card for Telegram."""
+    h_rows = match.get("home_goal_rows") or [
+        {"scorer": g, "minute": "", "assist": ""} for g in match.get("home_goals", [])
+    ]
+    a_rows = match.get("away_goal_rows") or [
+        {"scorer": g, "minute": "", "assist": ""} for g in match.get("away_goals", [])
+    ]
+    max_g_rows = max(1, min(5, max(len(h_rows), len(a_rows))))
+    goals_box_h = 74 + max_g_rows * 54
+
+    W = 1080
+    H = 1285 + goals_box_h
     img = Image.new("RGBA", (W, H), (8, 12, 19, 255))
 
     # Subtle radial stadium spotlights
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
     gd.ellipse((120, -120, 960, 520), fill=(16, 185, 129, 44))
-    gd.ellipse((240, 820, 840, 1420), fill=(224, 178, 62, 24))
+    gd.ellipse((240, H - 560, 840, H), fill=(224, 178, 62, 24))
     glow = glow.filter(ImageFilter.GaussianBlur(95))
     img = Image.alpha_composite(img, glow)
     d = ImageDraw.Draw(img)
 
     # Top Masthead
-    d.rectangle((0, 0, W, 5), fill=(16, 185, 129, 255))
-    d.rectangle((54, 48, 66, 60), fill=(220, 38, 38, 255))
-    d.text((78, 40), "MATCHWIRE", font=_font(FONT_BLACK, 24), fill=(246, 248, 251, 255))
+    d.rectangle((0, 0, W, 6), fill=(16, 185, 129, 255))
+    d.rectangle((54, 46, 68, 60), fill=(220, 38, 38, 255))
+    d.text((82, 38), "MATCHWIRE", font=_font(FONT_BLACK, 25), fill=(246, 248, 251, 255))
     lg_txt = f"{match['league']}  •  FULL TIME"
-    lb = d.textbbox((0, 0), lg_txt, font=_font(FONT_COND, 23))
-    d.rounded_rectangle((W - 54 - (lb[2] - lb[0]) - 28, 36, W - 54, 72), radius=6, fill=(18, 26, 39, 230), outline=(255, 255, 255, 42), width=1)
-    d.text((W - 54 - (lb[2] - lb[0]) - 14, 43), lg_txt, font=_font(FONT_COND, 23), fill=(16, 185, 129, 255))
+    lb = d.textbbox((0, 0), lg_txt, font=_font(FONT_COND, 22))
+    d.rounded_rectangle((W - 54 - (lb[2] - lb[0]) - 30, 34, W - 54, 72), radius=8, fill=(18, 26, 39, 235), outline=(16, 185, 129, 155), width=1)
+    d.text((W - 54 - (lb[2] - lb[0]) - 15, 42), lg_txt, font=_font(FONT_COND, 22), fill=(16, 185, 129, 255))
 
-    # Scoreboard Card (y=102..420)
-    d.rounded_rectangle((48, 102, W - 48, 430), radius=18, fill=(12, 18, 29, 235), outline=(255, 255, 255, 36), width=1)
-    d.rectangle((48, 102, W - 48, 106), fill=(16, 185, 129, 240))
+    # 1. Scoreboard Hero Card (y=98..348)
+    d.rounded_rectangle((46, 98, W - 46, 348), radius=20, fill=(12, 18, 29, 238), outline=(255, 255, 255, 40), width=1)
+    d.rectangle((46, 98, W - 46, 103), fill=(16, 185, 129, 245))
 
     h_crest = download_crest(match["home"]["logo"], Path("matchwire_home_crest.png"))
     a_crest = download_crest(match["away"]["logo"], Path("matchwire_away_crest.png"))
-
-    img = _paste_bright_crest(img, h_crest, 219, 213, 132)
-    img = _paste_bright_crest(img, a_crest, W - 219, 213, 132)
+    img = _paste_bright_crest(img, h_crest, 218, 198, 126)
+    img = _paste_bright_crest(img, a_crest, W - 218, 198, 126)
     d = ImageDraw.Draw(img)
 
     score_txt = f"{match['home']['score']}  -  {match['away']['score']}"
-    sf = _font(FONT_BLACK, 84)
+    sf = _font(FONT_BLACK, 88)
     sb = d.textbbox((0, 0), score_txt, font=sf)
-    d.text(((W - (sb[2] - sb[0])) // 2, 168), score_txt, font=sf, fill=(248, 250, 252, 255))
+    d.text(((W - (sb[2] - sb[0])) // 2, 148), score_txt, font=sf, fill=(248, 250, 252, 255))
 
-    nf = _font(FONT_BOLD, 25)
-    for txt, cx in ((match["home"]["short"], 219), (match["away"]["short"], W - 219)):
-        nb = d.textbbox((0, 0), txt, font=nf)
-        d.text((cx - (nb[2] - nb[0]) // 2, 296), txt, font=nf, fill=(235, 241, 248, 255))
+    nf = _font(FONT_BOLD, 27)
+    for txt, cx in ((match["home"]["short"], 218), (match["away"]["short"], W - 218)):
+        short_t = txt[:16]
+        nb = d.textbbox((0, 0), short_t, font=nf)
+        d.text((cx - (nb[2] - nb[0]) // 2, 282), short_t, font=nf, fill=(240, 245, 251, 255))
 
-    # Goal scorers row inside scoreboard bottom
-    gf = _font(FONT_MED, 19)
-    h_g = ", ".join(match.get("home_goals", [])[:3]) or "No goals"
-    a_g = ", ".join(match.get("away_goals", [])[:3]) or "No goals"
-    if len(h_g) > 36:
-        h_g = h_g[:33] + "..."
-    if len(a_g) > 36:
-        a_g = a_g[:33] + "..."
-    d.line((84, 344, W - 84, 344), fill=(255, 255, 255, 24), width=1)
-    d.text((84, 364), h_g, font=gf, fill=(175, 188, 204, 255))
-    ab = d.textbbox((0, 0), a_g, font=gf)
-    d.text((W - 84 - (ab[2] - ab[0]), 364), a_g, font=gf, fill=(175, 188, 204, 255))
+    if match.get("venue"):
+        vf = _font(FONT_MED, 19)
+        vtxt = str(match["venue"])[:34]
+        vb = d.textbbox((0, 0), vtxt, font=vf)
+        d.text(((W - (vb[2] - vb[0])) // 2, 260), vtxt, font=vf, fill=(142, 158, 178, 255))
 
-    # Match Stats Card (y=456..838)
-    d.rounded_rectangle((48, 456, W - 48, 838), radius=18, fill=(12, 18, 29, 235), outline=(255, 255, 255, 34), width=1)
-    d.text((82, 480), "MATCH STATS", font=_font(FONT_COND, 24), fill=(16, 185, 129, 255))
+    # 2. Dedicated GOALS & ASSISTS Card (y=368 .. 368 + goals_box_h)
+    gy0 = 368
+    gy1 = gy0 + goals_box_h
+    d.rounded_rectangle((46, gy0, W - 46, gy1), radius=18, fill=(12, 18, 29, 238), outline=(255, 255, 255, 36), width=1)
+    d.text((82, gy0 + 18), "GOALS & ASSISTS", font=_font(FONT_COND, 21), fill=(16, 185, 129, 255))
+    d.line((W // 2, gy0 + 52, W // 2, gy1 - 16), fill=(255, 255, 255, 24), width=1)
 
-    sy = 528
-    val_f = _font(FONT_BOLD, 24)
+    sc_font = _font(FONT_BOLD, 21)
+    as_font = _font(FONT_MED, 17)
+    row_y = gy0 + 54
+    for idx_row in range(max_g_rows):
+        if idx_row < len(h_rows):
+            gr = h_rows[idx_row]
+            main_txt = f"{gr['minute']}  {gr['scorer']}".strip() if gr.get("minute") else gr["scorer"]
+            d.text((82, row_y), main_txt[:28], font=sc_font, fill=(240, 245, 251, 255))
+            if gr.get("assist"):
+                d.text((82, row_y + 24), f"Asst: {gr['assist'][:28]}", font=as_font, fill=(56, 189, 248, 255))
+        elif idx_row == 0 and not h_rows:
+            d.text((82, row_y + 8), "No goals", font=as_font, fill=(125, 140, 158, 255))
+
+        if idx_row < len(a_rows):
+            gr = a_rows[idx_row]
+            main_txt = f"{gr['minute']}  {gr['scorer']}".strip() if gr.get("minute") else gr["scorer"]
+            d.text((W // 2 + 28, row_y), main_txt[:28], font=sc_font, fill=(240, 245, 251, 255))
+            if gr.get("assist"):
+                d.text((W // 2 + 28, row_y + 24), f"Asst: {gr['assist'][:28]}", font=as_font, fill=(56, 189, 248, 255))
+        elif idx_row == 0 and not a_rows:
+            d.text((W // 2 + 28, row_y + 8), "No goals", font=as_font, fill=(125, 140, 158, 255))
+        row_y += 54
+
+    # 3. Match Stats Card (starts cleanly after Goals & Assists card)
+    st_y0 = gy1 + 20
+    st_y1 = st_y0 + 382
+    d.rounded_rectangle((46, st_y0, W - 46, st_y1), radius=18, fill=(12, 18, 29, 238), outline=(255, 255, 255, 36), width=1)
+    d.text((82, st_y0 + 22), "MATCH STATS", font=_font(FONT_COND, 23), fill=(16, 185, 129, 255))
+
+    sy = st_y0 + 70
+    val_f = _font(FONT_BLACK, 25)
     lbl_f = _font(FONT_SEMI, 22)
     for row in match.get("stats", [])[:5]:
         hv, av, lbl = row["home"], row["away"], row["label"]
@@ -518,65 +615,70 @@ def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_
 
         d.text((82, sy), hv, font=val_f, fill=(246, 248, 251, 255))
         lb = d.textbbox((0, 0), lbl, font=lbl_f)
-        d.text(((W - (lb[2] - lb[0])) // 2, sy + 2), lbl, font=lbl_f, fill=(170, 184, 200, 255))
+        d.text(((W - (lb[2] - lb[0])) // 2, sy + 2), lbl, font=lbl_f, fill=(175, 190, 206, 255))
         ab = d.textbbox((0, 0), av, font=val_f)
         d.text((W - 82 - (ab[2] - ab[0]), sy), av, font=val_f, fill=(246, 248, 251, 255))
 
         bar_y = sy + 36
         bar_w = W - 164
         split_x = 82 + int(bar_w * h_ratio)
-        d.rounded_rectangle((82, bar_y, W - 82, bar_y + 10), radius=5, fill=(56, 189, 248, 210))
-        d.rounded_rectangle((82, bar_y, max(92, split_x), bar_y + 10), radius=5, fill=(16, 185, 129, 245))
+        d.rounded_rectangle((82, bar_y, W - 82, bar_y + 12), radius=6, fill=(56, 189, 248, 215))
+        d.rounded_rectangle((82, bar_y, max(94, split_x), bar_y + 12), radius=6, fill=(16, 185, 129, 250))
         sy += 60
 
-    # MOTM + Underrated Spotlight Cards (y=864..1074)
+    # 4. MOTM + Underrated Spotlight Cards
+    motm_y0 = st_y1 + 22
+    motm_y1 = motm_y0 + 206
     motm = match.get("motm")
     underrated = match.get("underrated")
-    half_w = (W - 96 - 20) // 2
+    half_w = (W - 92 - 20) // 2
 
     for idx, (card_title, player, accent_c) in enumerate((
         ("MAN OF THE MATCH", motm, (224, 178, 62)),
         ("UNDERRATED STAR", underrated, (16, 185, 129)),
     )):
-        cx0 = 48 + idx * (half_w + 20)
+        cx0 = 46 + idx * (half_w + 20)
         cx1 = cx0 + half_w
-        d.rounded_rectangle((cx0, 864, cx1, 1068), radius=16, fill=(12, 18, 29, 235), outline=(255, 255, 255, 36), width=1)
-        d.rectangle((cx0, 864, cx1, 868), fill=(*accent_c, 245))
-        d.text((cx0 + 24, 886), card_title, font=_font(FONT_COND, 21), fill=(*accent_c, 255))
+        d.rounded_rectangle((cx0, motm_y0, cx1, motm_y1), radius=16, fill=(12, 18, 29, 238), outline=(*accent_c, 90), width=1)
+        d.rectangle((cx0, motm_y0, cx1, motm_y0 + 5), fill=(*accent_c, 250))
+        d.text((cx0 + 24, motm_y0 + 22), card_title, font=_font(FONT_COND, 21), fill=(*accent_c, 255))
 
         if player:
             r_str = f"{player['rating']:.1f}"
-            d.rounded_rectangle((cx1 - 92, 884, cx1 - 22, 932), radius=10, fill=_rating_color(player["rating"]))
+            d.rounded_rectangle((cx1 - 92, motm_y0 + 20, cx1 - 22, motm_y0 + 68), radius=10, fill=_rating_color(player["rating"]))
             rb = d.textbbox((0, 0), r_str, font=_font(FONT_BLACK, 26))
-            d.text((cx1 - 92 + (70 - (rb[2] - rb[0])) // 2, 892), r_str, font=_font(FONT_BLACK, 26), fill=(7, 11, 17, 255))
+            d.text((cx1 - 92 + (70 - (rb[2] - rb[0])) // 2, motm_y0 + 28), r_str, font=_font(FONT_BLACK, 26), fill=(7, 11, 17, 255))
 
             pname = player["name"]
             if len(pname) > 22:
                 pname = pname[:20] + ".."
-            d.text((cx0 + 24, 944), pname, font=_font(FONT_BOLD, 28), fill=(246, 248, 251, 255))
-            d.text((cx0 + 24, 984), f"{player['team_abbr']}  •  {player['pos']}", font=_font(FONT_SEMI, 21), fill=(168, 182, 198, 255))
-            d.text((cx0 + 24, 1018), player["highlights"][:36], font=_font(FONT_MED, 21), fill=(*accent_c, 255))
+            d.text((cx0 + 24, motm_y0 + 80), pname, font=_font(FONT_BOLD, 28), fill=(246, 248, 251, 255))
+            d.text((cx0 + 24, motm_y0 + 120), f"{player['team_abbr']}  •  {player['pos']}", font=_font(FONT_SEMI, 21), fill=(168, 182, 198, 255))
+            d.text((cx0 + 24, motm_y0 + 154), player["highlights"][:36], font=_font(FONT_MED, 21), fill=(*accent_c, 255))
 
-    # Top Player Ratings Strip (y=1092..1262)
-    d.rounded_rectangle((48, 1092, W - 48, 1260), radius=16, fill=(12, 18, 29, 235), outline=(255, 255, 255, 32), width=1)
-    d.text((82, 1112), "TOP PLAYER RATINGS", font=_font(FONT_COND, 21), fill=(168, 182, 198, 255))
+    # 5. Top Player Ratings Strip
+    tp_y0 = motm_y1 + 22
+    tp_y1 = tp_y0 + 168
+    d.rounded_rectangle((46, tp_y0, W - 46, tp_y1), radius=16, fill=(12, 18, 29, 238), outline=(255, 255, 255, 34), width=1)
+    d.text((82, tp_y0 + 18), "TOP PLAYER RATINGS", font=_font(FONT_COND, 21), fill=(168, 182, 198, 255))
 
     top_players = match.get("top_ratings", [])[:4]
     col_w = (W - 164 - 36) // 4
     for i, tp in enumerate(top_players):
         px0 = 82 + i * (col_w + 12)
-        d.rounded_rectangle((px0, 1152, px0 + col_w, 1240), radius=12, fill=(18, 26, 40, 225), outline=(255, 255, 255, 24), width=1)
+        d.rounded_rectangle((px0, tp_y0 + 56, px0 + col_w, tp_y1 - 20), radius=12, fill=(18, 26, 40, 230), outline=(255, 255, 255, 26), width=1)
         r_txt = f"{tp['rating']:.1f}"
-        d.rounded_rectangle((px0 + 12, 1164, px0 + 72, 1196), radius=6, fill=_rating_color(tp["rating"]))
-        d.text((px0 + 24, 1168), r_txt, font=_font(FONT_BLACK, 20), fill=(7, 11, 17, 255))
-        d.text((px0 + 82, 1169), tp["team_abbr"], font=_font(FONT_COND, 19), fill=(168, 182, 198, 255))
+        d.rounded_rectangle((px0 + 12, tp_y0 + 68, px0 + 72, tp_y0 + 100), radius=6, fill=_rating_color(tp["rating"]))
+        d.text((px0 + 24, tp_y0 + 72), r_txt, font=_font(FONT_BLACK, 20), fill=(7, 11, 17, 255))
+        d.text((px0 + 82, tp_y0 + 73), tp["team_abbr"], font=_font(FONT_COND, 19), fill=(168, 182, 198, 255))
         sn = tp["name"].split()[-1][:14]
-        d.text((px0 + 12, 1206), sn, font=_font(FONT_BOLD, 21), fill=(240, 245, 250, 255))
+        d.text((px0 + 12, tp_y0 + 110), sn, font=_font(FONT_BOLD, 21), fill=(240, 245, 250, 255))
 
     # Footer
-    d.text((54, 1292), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
+    fy = H - 56
+    d.text((54, fy), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
     cb = d.textbbox((0, 0), "@matchwirenews", font=_font(FONT_BOLD, 22))
-    d.text((W - 54 - (cb[2] - cb[0]), 1290), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
+    d.text((W - 54 - (cb[2] - cb[0]), fy - 2), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
 
     img.convert("RGB").save(out_path, "PNG")
     return out_path

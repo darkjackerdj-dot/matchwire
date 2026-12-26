@@ -1555,21 +1555,42 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
         d0.text((cx - (tb[2] - tb[0]) // 2, 588), short_n, font=tn_f, fill=(244, 247, 251, 255))
 
     d0.line((84, 668, 912, 668), fill=(255, 255, 255, 26), width=1)
-    _draw_tracked_text(d0, (84, 694), "GOAL SCORERS", load_font("condensed", 22), (*accent, 255), tracking=2)
+    _draw_tracked_text(d0, (84, 694), "GOALS & ASSISTS", load_font("condensed", 22), (*accent, 255), tracking=2)
 
-    gf = load_font("medium", 26)
-    h_goals = match.get("home_goals") or ["No goals"]
-    a_goals = match.get("away_goals") or ["No goals"]
-    gy = 744
-    for g in h_goals[:5]:
-        d0.text((84, gy), g[:26], font=gf, fill=(215, 224, 236, 255))
-        gy += 42
-    gy = 744
-    for g in a_goals[:5]:
-        txt = g[:26]
+    gf = load_font("bold", 23)
+    af = load_font("medium", 19)
+    h_rows = match.get("home_goal_rows") or [{"scorer": g, "minute": "", "assist": ""} for g in (match.get("home_goals") or [])]
+    a_rows = match.get("away_goal_rows") or [{"scorer": g, "minute": "", "assist": ""} for g in (match.get("away_goals") or [])]
+
+    gy = 740
+    if not h_rows:
+        d0.text((84, gy), "No goals", font=gf, fill=(140, 155, 174, 255))
+    for gr in h_rows[:4]:
+        lbl = f"{gr['minute']} {gr['scorer']}".strip() if gr.get("minute") else gr["scorer"]
+        d0.text((84, gy), lbl[:26], font=gf, fill=(235, 242, 250, 255))
+        if gr.get("assist"):
+            d0.text((84, gy + 26), f"Asst: {gr['assist'][:26]}", font=af, fill=(56, 189, 248, 255))
+            gy += 58
+        else:
+            gy += 42
+
+    gy = 740
+    if not a_rows:
+        txt = "No goals"
         gb = d0.textbbox((0, 0), txt, font=gf)
-        d0.text((912 - (gb[2] - gb[0]), gy), txt, font=gf, fill=(215, 224, 236, 255))
-        gy += 42
+        d0.text((912 - (gb[2] - gb[0]), gy), txt, font=gf, fill=(140, 155, 174, 255))
+    for gr in a_rows[:4]:
+        lbl = f"{gr['minute']} {gr['scorer']}".strip() if gr.get("minute") else gr["scorer"]
+        txt = lbl[:26]
+        gb = d0.textbbox((0, 0), txt, font=gf)
+        d0.text((912 - (gb[2] - gb[0]), gy), txt, font=gf, fill=(235, 242, 250, 255))
+        if gr.get("assist"):
+            atxt = f"Asst: {gr['assist'][:26]}"
+            ab = d0.textbbox((0, 0), atxt, font=af)
+            d0.text((912 - (ab[2] - ab[0]), gy + 26), atxt, font=af, fill=(56, 189, 248, 255))
+            gy += 58
+        else:
+            gy += 42
 
     # Key spotlight preview at bottom of Beat 0 card
     if motm:

@@ -1465,14 +1465,29 @@ async function checkLiveMatchTrigger(env) {
   if (!env.GITHUB_WORKFLOW_TOKEN) return;
   const leagues = [
     "eng.1",
+    "eng.2",
+    "eng.fa",
+    "eng.league_cup",
     "esp.1",
-    "uefa.champions",
-    "uefa.europa",
+    "esp.copa_del_rey",
     "ita.1",
     "ger.1",
     "fra.1",
+    "uefa.champions",
+    "uefa.europa",
+    "uefa.europa.conf",
+    "ned.1",
+    "por.1",
+    "tur.1",
+    "sco.1",
+    "bel.1",
     "ksa.1",
     "usa.1",
+    "mex.1",
+    "bra.1",
+    "arg.1",
+    "fifa.world",
+    "caf.nations",
   ];
 
   const sigParts = [];

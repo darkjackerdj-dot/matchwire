@@ -429,8 +429,8 @@ def process_live_match_updates() -> None:
         _save_json_list(MATCH_SEEN_FILE, seen_matches[-400:])
 
 
-def process_finished_matches(max_per_run: int = 3) -> None:
-    """Fetch major finished matches (no ISL/minor tiers), render Matchwire Short + Telegram card."""
+def process_finished_matches(max_tg_per_run: int = 8, max_yt_per_run: int = 3) -> None:
+    """Fetch all global finished matches, send Matchwire Telegram cards, and upload top recap Shorts."""
     seen_matches = _load_json_list(MATCH_SEEN_FILE)
     try:
         matches = fetch_recent_finished_matches(max_age_hours=18.0)
@@ -440,72 +440,74 @@ def process_finished_matches(max_per_run: int = 3) -> None:
 
     pending = [m for m in matches if m.get("event_id") and m["event_id"] not in seen_matches]
     if not pending:
-        log("⚽ No new big-match results pending.")
+        log("⚽ No new match results pending.")
         return
 
     bot_token = _get_telegram_bot_token()
     subscribers = fetch_bot_subscribers() if bot_token else []
-    processed = 0
+    tg_sent_count = 0
+    yt_sent_count = 0
+
     for match in pending:
-        if processed >= max_per_run:
+        if tg_sent_count >= max_tg_per_run:
             break
         eid = match["event_id"]
         home = match["home"]
         away = match["away"]
         league = match.get("league", "Football")
         headline = f"{home['short']} {home['score']}-{away['score']} {away['short']} | {league} Stats & MOTM"
-        log(f"🏟️ Processing big match result: {headline} (event={eid})")
+        log(f"🏟️ Processing match result: {headline} (event={eid})")
 
-        MATCH_JSON_FILE.write_text(json.dumps(match, indent=2))
-        bullets = []
-        if match.get("motm"):
-            motm = match["motm"]
-            bullets.append(f"MOTM: {motm['name']} ({motm['rating']:.1f} • {motm.get('highlights') or 'Top Star'})")
-        if match.get("underrated"):
-            und = match["underrated"]
-            bullets.append(f"Underrated Star: {und['name']} ({und['rating']:.1f} • {und.get('highlights') or 'Unsung Hero'})")
-
-        METADATA_FILE.write_text(json.dumps({
-            "title": headline,
-            "source": "Matchwire",
-            "link": "https://www.youtube.com/@matchwirenews-m1z",
-            "summary": f"Full Time: {home['short']} {home['score']} - {away['score']} {away['short']}",
-            "bullets": bullets,
-            "badge": f"{league.upper()} RECAP",
-            "hashtags": ["#Matchwire", "#Football", "#FootballStats", "#PlayerRatings", "#Shorts"],
-            "tags": ["football", "soccer", home["short"], away["short"], league, "player ratings", "motm"],
-        }, indent=2))
-
-        subprocess.run(
-            [PYTHON_BIN, str(BASE_DIR / "youtube_news_short.py"), "--match-file", str(MATCH_JSON_FILE)],
-            check=True,
-            cwd=str(BASE_DIR),
-        )
-
-        match_story = {
-            "title": headline,
-            "source": "Matchwire",
-            "link": "https://www.youtube.com/@matchwirenews-m1z",
-        }
         youtube_url = None
-        quota_blocked = False
-        try:
-            video_id = upload_to_youtube(match_story)
-            youtube_url = f"https://www.youtube.com/shorts/{video_id}"
-        except HttpError as exc:
-            err_text = str(exc)
-            log(f"YOUTUBE MATCH UPLOAD ERROR: {exc}")
-            if (
-                "uploadLimitExceeded" in err_text
-                or "number of videos they may upload" in err_text
-                or "rateLimitExceeded" in err_text
-                or "Video Uploads per day" in err_text
-                or "Quota exceeded for quota metric" in err_text
-            ):
-                quota_blocked = True
-            else:
-                raise
+        if yt_sent_count < max_yt_per_run:
+            MATCH_JSON_FILE.write_text(json.dumps(match, indent=2))
+            bullets = []
+            if match.get("motm"):
+                motm = match["motm"]
+                bullets.append(f"MOTM: {motm['name']} ({motm['rating']:.1f} • {motm.get('highlights') or 'Top Star'})")
+            if match.get("underrated"):
+                und = match["underrated"]
+                bullets.append(f"Underrated Star: {und['name']} ({und['rating']:.1f} • {und.get('highlights') or 'Unsung Hero'})")
 
+            METADATA_FILE.write_text(json.dumps({
+                "title": headline,
+                "source": "Matchwire",
+                "link": "https://www.youtube.com/@matchwirenews-m1z",
+                "summary": f"Full Time: {home['short']} {home['score']} - {away['score']} {away['short']}",
+                "bullets": bullets,
+                "badge": f"{league.upper()} RECAP",
+                "hashtags": ["#Matchwire", "#Football", "#FootballStats", "#PlayerRatings", "#Shorts"],
+                "tags": ["football", "soccer", home["short"], away["short"], league, "player ratings", "motm"],
+            }, indent=2))
+
+            subprocess.run(
+                [PYTHON_BIN, str(BASE_DIR / "youtube_news_short.py"), "--match-file", str(MATCH_JSON_FILE)],
+                check=True,
+                cwd=str(BASE_DIR),
+            )
+
+            match_story = {
+                "title": headline,
+                "source": "Matchwire",
+                "link": "https://www.youtube.com/@matchwirenews-m1z",
+            }
+            try:
+                video_id = upload_to_youtube(match_story)
+                youtube_url = f"https://www.youtube.com/shorts/{video_id}"
+                yt_sent_count += 1
+            except HttpError as exc:
+                err_text = str(exc)
+                log(f"YOUTUBE MATCH UPLOAD ERROR: {exc}")
+                if not (
+                    "uploadLimitExceeded" in err_text
+                    or "number of videos they may upload" in err_text
+                    or "rateLimitExceeded" in err_text
+                    or "Video Uploads per day" in err_text
+                    or "Quota exceeded for quota metric" in err_text
+                ):
+                    raise
+
+        sent_tg = False
         if bot_token:
             try:
                 card_path = render_match_telegram_card(match, MATCH_CARD_FILE)
@@ -515,13 +517,11 @@ def process_finished_matches(max_per_run: int = 3) -> None:
                     send_match_to_telegram(match, card_path, bot_token, str(sub_id), youtube_url=youtube_url)
             except Exception as exc:
                 log(f"⚠️ Telegram match card send error: {exc}")
-        else:
-            log("ℹ️ TELEGRAM_BOT_TOKEN not configured; skipping Telegram match card.")
 
-        if youtube_url or quota_blocked:
+        if sent_tg or youtube_url or not bot_token:
             seen_matches.append(eid)
             _save_json_list(MATCH_SEEN_FILE, seen_matches[-400:])
-            processed += 1
+            tg_sent_count += 1
 
 
 def fetch_bot_subscribers() -> list:
