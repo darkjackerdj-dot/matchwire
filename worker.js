@@ -160,16 +160,24 @@ function normalize(text) {
 }
 
 function decodeHtml(text) {
-  return text
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, "$1")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+  let s = String(text || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, "$1");
+  // Unescape double/single encoded HTML entities first so embedded <p>, <a>, <br> get stripped cleanly
+  for (let pass = 0; pass < 2; pass++) {
+    s = s
+      .replace(/&amp;/gi, "&")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+      .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  }
+  return s
+    .replace(/<(?:br|\/p|\/div|\/li)\b[^>]*>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function extractTag(block, tag) {
@@ -187,14 +195,25 @@ function isRumour(title) {
   return RUMOUR_WORDS.some((word) => text.includes(word));
 }
 
-function isGoodNews(title) {
+function isGoodNews(title, link = "") {
   const text = normalize(title);
+  const urlLow = String(link || "").toLowerCase();
 
   if (!FOOTBALL_WORDS.some((word) => text.includes(word))) {
     return false;
   }
 
   if (LOW_VALUE_WORDS.some((word) => text.includes(word))) {
+    return false;
+  }
+
+  // Filter live-blog / minute-by-minute ticker spam so Telegram gets real stories
+  if (
+    /\bteam news live\b|\bas it happened\b|\blive updates?\b/.test(text) ||
+    /(?:–|-|\|)\s*live!?$/.test(text) ||
+    /\blive!$/.test(text) ||
+    /\/football\/live\/|\/live-blog\b|\/liveblog\b/.test(urlLow)
+  ) {
     return false;
   }
 
@@ -279,8 +298,11 @@ async function fetchFeed(source) {
       const title = extractTag(item, "title");
       const link = extractTag(item, "link");
       const rawSummary =
-        extractTag(item, "description") || extractTag(item, "summary") || "";
-      const summary = rawSummary.replace(/\s+/g, " ").trim().slice(0, 240);
+        extractTag(item, "content:encoded") ||
+        extractTag(item, "description") ||
+        extractTag(item, "summary") ||
+        "";
+      const summary = rawSummary.replace(/\s+/g, " ").trim().slice(0, 600);
       const published =
         extractTag(item, "pubDate") ||
         extractTag(item, "published") ||
@@ -290,7 +312,7 @@ async function fetchFeed(source) {
         continue;
       }
 
-      if (!isGoodNews(title)) {
+      if (!isGoodNews(title, link)) {
         continue;
       }
 
@@ -389,44 +411,201 @@ function classifyArticleHeader(article) {
   return "🔥 MATCHWIRE  •  FOOTBALL DESK";
 }
 
-function buildTelegramSummary(article) {
-  const raw = String(article.summary || "").trim();
-  if (!raw || raw.length < 28) return "";
-  const titleLow = String(article.title || "").trim().toLowerCase();
-  if (raw.toLowerCase() === titleLow) return "";
-  let clean = raw;
-  if (clean.length > 195) {
-    clean = clean.slice(0, 192).replace(/\s+\S*$/, "") + "...";
+const STORY_BOILERPLATE = [
+  "cookie",
+  "privacy policy",
+  "sign up",
+  "newsletter",
+  "subscribe",
+  "follow us",
+  "advertisement",
+  "all rights reserved",
+  "getty images",
+  "photograph:",
+  "related:",
+  "watch:",
+  "listen to",
+  "live scores",
+  "live updates",
+  "read more",
+  "javascript",
+  "bbc sport app",
+  "sky sports app",
+  "download the",
+  "terms of use",
+];
+
+function isCleanStorySentence(text, title) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  if (s.length < 40 || s.length > 420) return false;
+  const low = s.toLowerCase();
+  if (STORY_BOILERPLATE.some((p) => low.includes(p))) return false;
+  if (low.includes("http://") || low.includes("https://")) return false;
+  if (title && low === String(title).trim().toLowerCase()) return false;
+  if (!/[a-zA-Z]{4,}/.test(s)) return false;
+  return true;
+}
+
+function splitCleanSentences(text, title) {
+  const cleaned = String(text || "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return [];
+  const parts = cleaned.split(/(?<=[.!?])\s+/);
+  const out = [];
+  for (const part of parts) {
+    const p = part.trim();
+    if (isCleanStorySentence(p, title)) {
+      out.push(p);
+    }
   }
-  return clean;
+  return out;
+}
+
+function clipText(text, maxLen) {
+  const s = String(text || "").trim();
+  if (s.length <= maxLen) return s;
+  return s.slice(0, maxLen - 3).replace(/\s+\S*$/, "") + "...";
+}
+
+async function fetchArticleStoryDetails(article) {
+  if (article._storyDetails) return article._storyDetails;
+
+  const fallbackSentences = splitCleanSentences(article.summary, article.title);
+  const result = {
+    lead: fallbackSentences[0] || "",
+    bullets: fallbackSentences.slice(1, 3),
+    ogImage: null,
+  };
+
+  if (!article.link) {
+    article._storyDetails = result;
+    return result;
+  }
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7500);
+    const resp = await fetch(article.link, {
+      signal: ctrl.signal,
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+    });
+    clearTimeout(timer);
+
+    if (!resp.ok) {
+      article._storyDetails = result;
+      return result;
+    }
+
+    const htmlText = await resp.text();
+    const collected = [];
+    const seenLow = new Set();
+
+    const pushCandidate = (raw) => {
+      const txt = decodeHtml(raw);
+      for (const sent of splitCleanSentences(txt, article.title)) {
+        const key = sent.toLowerCase().slice(0, 64);
+        if (!seenLow.has(key)) {
+          seenLow.add(key);
+          collected.push(sent);
+        }
+      }
+    };
+
+    // 1. Extract <p> body paragraphs from the article
+    const pMatches = htmlText.match(/<p\b[^>]*>[\s\S]*?<\/p>/gi) || [];
+    for (const pTag of pMatches.slice(0, 28)) {
+      pushCandidate(pTag);
+      if (collected.length >= 6) break;
+    }
+
+    // 2. Fallback to meta description / og:description
+    if (collected.length < 2) {
+      const metaDesc =
+        htmlText.match(/<meta[^>]+(?:property=["']og:description["']|name=["']description["'])[^>]+content=["']([^"']+)["']/i) ||
+        htmlText.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property=["']og:description["']|name=["']description["'])/i);
+      if (metaDesc && metaDesc[1]) {
+        pushCandidate(metaDesc[1]);
+      }
+    }
+
+    // 3. Fallback og:image if RSS lacked a clean image
+    if (!article.image) {
+      const ogImg =
+        htmlText.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+        htmlText.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+      if (ogImg && ogImg[1]) {
+        result.ogImage = ogImg[1].replace(/&amp;/g, "&").trim();
+      }
+    }
+
+    if (collected.length > 0) {
+      result.lead = collected[0];
+      result.bullets = collected.slice(1, 4);
+    }
+  } catch (error) {
+    console.log(`Article detail fetch skipped (${article.source}): ${error}`);
+  }
+
+  article._storyDetails = result;
+  return result;
 }
 
 async function sendArticle(env, chatId, article) {
   const header = classifyArticleHeader(article);
-  const summaryLine = buildTelegramSummary(article);
+  const details = await fetchArticleStoryDetails(article);
   const safeUrl = escapeHtml(article.link);
+  const footer =
+    `📡 <b>${escapeHtml(article.source)}</b>  •  📺 <a href="https://www.youtube.com/@matchwirenews-m1z">Watch Shorts</a>\n` +
+    `🔗 <a href="${safeUrl}">Read Full Story →</a>`;
 
-  const lines = [
-    `<b>${escapeHtml(header)}</b>`,
-    "",
-    `📰 <b>${escapeHtml(article.title)}</b>`,
-  ];
-  if (summaryLine) {
-    lines.push("", `💬 <i>${escapeHtml(summaryLine)}</i>`);
+  const leadText = details.lead ? clipText(details.lead, 240) : "";
+  const bulletTexts = (details.bullets || [])
+    .slice(0, 3)
+    .map((b) => clipText(b, 175));
+
+  const buildCaption = (bulletsList) => {
+    const parts = [
+      `<b>${escapeHtml(header)}</b>`,
+      "",
+      `📰 <b>${escapeHtml(article.title)}</b>`,
+    ];
+    if (leadText) {
+      parts.push("", escapeHtml(leadText));
+    }
+    if (bulletsList.length > 0) {
+      parts.push("", "<b>📌 Key Details:</b>");
+      for (const b of bulletsList) {
+        parts.push(`▸ ${escapeHtml(b)}`);
+      }
+    }
+    parts.push("", footer);
+    return parts.join("\n");
+  };
+
+  // Fit inside Telegram 1024-char sendPhoto caption limit cleanly
+  let caption = buildCaption(bulletTexts);
+  while (caption.length > 990 && bulletTexts.length > 0) {
+    bulletTexts.pop();
+    caption = buildCaption(bulletTexts);
   }
-  lines.push(
-    "",
-    `📡 Source: <b>${escapeHtml(article.source)}</b>  |  📺 <a href="https://www.youtube.com/@matchwirenews-m1z">YouTube Shorts</a>`,
-    `🔗 <a href="${safeUrl}">Read Full Story →</a>`
-  );
-  const caption = lines.join("\n");
+  if (caption.length > 1000) {
+    caption = buildCaption([]).slice(0, 995) + "...";
+  }
 
-  // Use the article thumbnail when the RSS feed provides one
-  if (article.image) {
+  const photoUrl = article.image || details.ogImage;
+
+  // Use the article thumbnail when available
+  if (photoUrl) {
     try {
       const photoResult = await telegram(env, "sendPhoto", {
         chat_id: chatId,
-        photo: article.image,
+        photo: photoUrl,
         caption,
         parse_mode: "HTML",
       });
