@@ -476,7 +476,7 @@ def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_
         d.text((px0 + 12, 1206), sn, font=_font(FONT_BOLD, 21), fill=(240, 245, 250, 255))
 
     # Footer
-    d.text((54, 1292), "MATCHWIRE  •  433 / ONEFOOTBALL STYLE MATCH CENTRE", font=_font(FONT_COND, 21), fill=(140, 156, 174, 255))
+    d.text((54, 1292), "MATCHWIRE  •  OFFICIAL MATCH CENTRE", font=_font(FONT_COND, 21), fill=(140, 156, 174, 255))
     cb = d.textbbox((0, 0), "@matchwirenews", font=_font(FONT_BOLD, 22))
     d.text((W - 54 - (cb[2] - cb[0]), 1290), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
 
@@ -484,8 +484,39 @@ def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_
     return out_path
 
 
+def send_telegram_photo(card_path: Path, caption: str, bot_token: str, chat_id: str = "@matchwirenews") -> bool:
+    """Send a PNG graphic card + HTML caption to a Telegram channel/chat."""
+    if not bot_token or not card_path.exists():
+        return False
+
+    boundary = "----MatchwireBoundary7MA4YWxkTrZu0gW"
+    photo_bytes = card_path.read_bytes()
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode(),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n".encode(),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:1020]}\r\n".encode(),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"card.png\"\r\nContent-Type: image/png\r\n\r\n".encode() + photo_bytes + b"\r\n",
+        f"--{boundary}--\r\n".encode(),
+    ]
+    body = b"".join(parts)
+
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        return bool(res.get("ok"))
+    except Exception as exc:
+        print(f"⚠️ Telegram photo send failed: {exc}")
+        return False
+
+
 def send_match_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id: str = "@matchwirenews", youtube_url: str | None = None) -> bool:
-    """Send 433-style match graphic card + rich HTML stats/ratings/MOTM caption to Telegram."""
+    """Send Matchwire match graphic card + rich HTML stats/ratings/MOTM caption to Telegram."""
     if not bot_token or not card_path.exists():
         return False
 
@@ -524,29 +555,4 @@ def send_match_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id
 
     lines.append("")
     lines.append("📲 @matchwirenews")
-    caption = "\n".join(lines)[:1020]
-
-    boundary = "----MatchwireBoundary7MA4YWxkTrZu0gW"
-    photo_bytes = card_path.read_bytes()
-    parts = [
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode(),
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n".encode(),
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode(),
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"match.png\"\r\nContent-Type: image/png\r\n\r\n".encode() + photo_bytes + b"\r\n",
-        f"--{boundary}--\r\n".encode(),
-    ]
-    body = b"".join(parts)
-
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{bot_token}/sendPhoto",
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-        return bool(res.get("ok"))
-    except Exception as exc:
-        print(f"⚠️ Telegram match send failed: {exc}")
-        return False
+    return send_telegram_photo(card_path, "\n".join(lines), bot_token, chat_id)

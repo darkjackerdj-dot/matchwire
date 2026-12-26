@@ -1,4 +1,5 @@
 import fcntl
+import html
 import json
 import os
 import socket
@@ -33,6 +34,7 @@ from match_stats import (
     fetch_recent_finished_matches,
     render_match_telegram_card,
     send_match_to_telegram,
+    send_telegram_photo,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -45,7 +47,9 @@ EVENTS_SEEN_FILE = BASE_DIR / "youtube_seen_events.json"
 MATCH_SEEN_FILE = BASE_DIR / "match_seen.json"
 MATCH_JSON_FILE = BASE_DIR / "matchwire_match.json"
 MATCH_CARD_FILE = BASE_DIR / "matchwire_tg_match.png"
+TG_NEWS_CARD_FILE = BASE_DIR / "matchwire_tg_news.png"
 METADATA_FILE = BASE_DIR / "matchwire_latest.json"
+MAX_STORIES_PER_RUN = 5
 
 QUEUE_URL = "https://matchwire.darkjackerdj.workers.dev/youtube-queue"
 QUEUE_TOKEN_FILE = BASE_DIR / ".youtube_queue_token"
@@ -455,6 +459,53 @@ def process_finished_matches(max_per_run: int = 1) -> None:
             processed += 1
 
 
+def send_news_to_telegram(story: dict, youtube_url: str | None = None, chat_id: str = "@matchwirenews") -> bool:
+    """Send 1080x1350 Status-Ready Matchwire News Card PNG + full story breakdown + YouTube link to Telegram."""
+    bot_token = _get_telegram_bot_token()
+    if not bot_token or not TG_NEWS_CARD_FILE.exists():
+        return False
+
+    latest_meta = {}
+    if METADATA_FILE.exists():
+        try:
+            latest_meta = json.loads(METADATA_FILE.read_text())
+        except Exception:
+            latest_meta = {}
+
+    title = (story.get("title") or "").strip()
+    source = (story.get("source") or "Matchwire").strip()
+    link = (story.get("link") or "").strip()
+    badge = latest_meta.get("badge") or "FOOTBALL NEWS"
+    summary = (latest_meta.get("summary") or story.get("summary") or "").strip()
+    bullets = latest_meta.get("bullets") or []
+
+    lines = [
+        f"🔥 <b>MATCHWIRE  •  {html.escape(badge)}</b>",
+        "",
+        f"📰 <b>{html.escape(title)}</b>",
+    ]
+    if summary and summary.lower() != title.lower():
+        if len(summary) > 220:
+            summary = summary[:217].rsplit(" ", 1)[0] + "..."
+        lines.extend(["", html.escape(summary)])
+
+    if bullets:
+        lines.extend(["", "<b>📌 Key Details:</b>"])
+        for b in bullets[:2]:
+            b_clean = b[:160].rsplit(" ", 1)[0] + "..." if len(b) > 160 else b
+            lines.append(f"▸ {html.escape(b_clean)}")
+
+    lines.append("")
+    if youtube_url:
+        lines.append(f"🎬 <a href=\"{html.escape(youtube_url)}\">Watch Video Short on YouTube</a>")
+    else:
+        lines.append("📺 <a href=\"https://www.youtube.com/@matchwirenews-m1z\">Matchwire YouTube Shorts</a>")
+    lines.append(f"📡 <b>{html.escape(source)}</b>  •  🔗 <a href=\"{html.escape(link)}\">Read Full Story →</a>")
+    lines.append("📲 @matchwirenews")
+
+    return send_telegram_photo(TG_NEWS_CARD_FILE, "\n".join(lines), bot_token, chat_id)
+
+
 def main() -> None:
     once_mode = "--once" in sys.argv
     is_ci = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -476,8 +527,13 @@ def main() -> None:
         log("=================================")
 
         idle_announced = False
+        stories_processed = 0
 
         while True:
+            if once_mode and stories_processed >= MAX_STORIES_PER_RUN:
+                process_finished_matches()
+                log(f"✅ Reached per-run cap ({MAX_STORIES_PER_RUN}); remaining items run next cycle.")
+                return
             try:
                 queue = fetch_youtube_queue()
             except Exception as exc:
@@ -541,8 +597,11 @@ def main() -> None:
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
+            youtube_url = None
+            quota_blocked = False
             try:
-                upload_to_youtube(story)
+                video_id = upload_to_youtube(story)
+                youtube_url = f"https://www.youtube.com/shorts/{video_id}"
             except HttpError as exc:
                 err_text = str(exc)
                 log(f"YOUTUBE API ERROR: {exc}")
@@ -553,13 +612,13 @@ def main() -> None:
                     or "Video Uploads per day" in err_text
                     or "Quota exceeded for quota metric" in err_text
                 ):
-                    log("⚠️ YouTube rejected upload (channel daily limit/quota). Will retry on next check without 24h lock.")
+                    log("⚠️ YouTube daily limit/quota hit; still posting Status Card to Telegram.")
+                    quota_blocked = True
+                else:
                     if once_mode:
-                        return
-                if once_mode:
-                    raise
-                time.sleep(POLL_INTERVAL_SECONDS)
-                continue
+                        raise
+                    time.sleep(POLL_INTERVAL_SECONDS)
+                    continue
             except Exception as exc:
                 log(f"❌ YouTube upload failed: {exc}")
                 if once_mode:
@@ -567,7 +626,24 @@ def main() -> None:
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
-            # Persist duplicate protection only after successful upload
+            try:
+                tg_ok = send_news_to_telegram(story, youtube_url=youtube_url)
+                log(f"📲 Telegram Status News Card sent={tg_ok}: {story['title']}")
+            except Exception as exc:
+                log(f"⚠️ Telegram Status News Card error: {exc}")
+
+            if quota_blocked:
+                # Avoid infinite retries while still marking story sent to Telegram
+                seen.append(story_key)
+                _save_json_list(SEEN_FILE, seen[-500:])
+                acknowledge_queue_story(story_key)
+                if once_mode:
+                    process_finished_matches()
+                    return
+                time.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
+            # Persist duplicate protection after successful processing
             seen.append(story_key)
             _save_json_list(SEEN_FILE, seen[-500:])
 
@@ -591,6 +667,7 @@ def main() -> None:
                 log(f"⚠️ Upload succeeded but queue ACK failed: {exc}")
                 return
 
+            stories_processed += 1
             log("➡️ Ready for next fresh story.")
     finally:
         try:

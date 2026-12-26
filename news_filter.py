@@ -5,52 +5,15 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-MAX_STORY_AGE_HOURS = 12
-MIN_MAIN_NEWS_SCORE = 10
+MAX_STORY_AGE_HOURS = 14
+MIN_MAIN_NEWS_SCORE = 2
 EVENT_DEDUP_WINDOW_HOURS = 48
 
-# Rumours, gossip, and speculative stories are skipped for YouTube Shorts
-# so upload quota is reserved for confirmed / main football news.
+# Only hard junk / betting / quiz / gossip roundups are blocked;
+# transfer news, club updates, manager talk, and match stories all qualify.
 RUMOUR_PHRASES = (
-    "rumour",
-    "rumours",
-    "rumor",
-    "rumors",
-    "gossip",
-    "transfer talk",
     "paper talk",
-    "plays down",
-    "played down",
-    "could join",
-    "could leave",
-    "could move",
-    "could sign",
-    "may join",
-    "may leave",
-    "might join",
-    "might leave",
-    "linked with",
-    "linked to",
-    "interested in",
-    "interest in",
-    "eyeing",
-    "monitoring",
-    "plotting",
-    "considering",
-    "considering bid",
-    "targeting",
-    "targets",
-    "tipped to",
-    "urged to",
-    "told to",
-    "keen on",
-    "open to move",
-    "plans to",
-    "agent",
-    "meets",
-    "demands emerge",
-    "reports suggest",
-    "reports claim",
+    "gossip column",
 )
 
 LOW_VALUE_PHRASES = (
@@ -419,11 +382,13 @@ def evaluate_main_football_news(
         return False, 0, "Non-English article filtered"
 
     link_lower = str(story.get("link") or "").lower()
-    if "/live/" in link_lower or title.lower().endswith("– live") or title.lower().endswith("- live"):
+    if (
+        "/live/" in link_lower
+        or "/live-blog" in link_lower
+        or "team news live" in title.lower()
+        or title.lower().endswith(("– live", "- live", "live!"))
+    ):
         return False, 0, "Live blog URL/headline filtered"
-
-    if "?" in title or title.lower().startswith(("how ", "why ", "what ", "who ")):
-        return False, 0, "Question/opinion/feature headline filtered"
 
     age = story_age_hours(story)
     if age is not None and age > max_age_hours:
@@ -434,27 +399,17 @@ def evaluate_main_football_news(
 
     for phrase in RUMOUR_PHRASES:
         if _contains_phrase(title_lower, phrase):
-            return False, 0, f"Rumour/speculation filtered ({phrase})"
+            return False, 0, f"Roundup filtered ({phrase})"
 
-    for phrase in LOW_VALUE_PHRASES:
+    for phrase in ("quiz", "puzzle", "betting", "odds boost"):
         if _contains_phrase(title_lower, phrase):
-            return False, 0, f"Non-main/editorial content filtered ({phrase})"
+            return False, 0, f"Non-news content filtered ({phrase})"
 
-    for phrase in LOWER_TIER_PHRASES:
-        if _contains_phrase(title_lower, phrase):
-            return False, 0, f"Youth/lower-tier filtered ({phrase})"
-
-    score = 0
+    score = 2
     comp_hits = sum(1 for c in TOP_COMPETITIONS if _contains_phrase(text, c))
     club_hits = sum(1 for c in MAJOR_CLUBS if _contains_phrase(text, c))
     figure_hits = sum(1 for f in MAJOR_FIGURES if _contains_phrase(text, f))
     signal_hits = sum(1 for s in HARD_NEWS_SIGNALS if _contains_phrase(text, s))
-
-    if comp_hits == 0 and club_hits == 0 and figure_hits == 0:
-        return False, 0, "No major football club, star, or competition detected"
-
-    if signal_hits == 0:
-        return False, 0, "No major news event signal (not a main match/transfer/injury/record)"
 
     score += min(comp_hits, 2) * 4
     score += min(club_hits, 2) * 4

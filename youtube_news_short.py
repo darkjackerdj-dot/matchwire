@@ -1594,7 +1594,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     d0.rectangle((48, bar_y0, 948, bar_y1), fill=(15, 22, 34, 240))
     d0.rectangle((48, bar_y0, 236, bar_y1), fill=(*accent, 255))
     d0.text((70, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
-    d0.text((258, bar_y0 + 17), "433 / ONEFOOTBALL STYLE MATCH CENTRE", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+    d0.text((258, bar_y0 + 17), "OFFICIAL MATCH CENTRE  |  STATS & RATINGS", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
     crd0_path = Path("matchwire_hud_0_card.png")
     crd0.save(crd0_path)
@@ -1757,7 +1757,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     d3.line((132, outro_top + 230, 868, outro_top + 230), fill=(255, 255, 255, 30), width=1)
     for txt, y_off, fnt, col in (
         ("Follow @matchwirenews", 268, load_font("bold", 38), (246, 248, 251, 255)),
-        ("Full 433 match stats card on Telegram @matchwirenews", 342, load_font("medium", 24), (178, 192, 208, 255)),
+        ("Full match stats card on Telegram @matchwirenews", 342, load_font("medium", 24), (178, 192, 208, 255)),
         ("Subscribe for daily football updates", 408, load_font("semibold", 28), (*accent, 255)),
     ):
         bb = d3.textbbox((0, 0), txt, font=fnt)
@@ -1768,6 +1768,107 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     huds.append({"kind": "outro", "outro": outro_path})
 
     return beats, visuals, huds, accent
+
+
+def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_tg_news.png")) -> Path:
+    """Render a 1080x1350 (4:5) WhatsApp-Status / Shareable Matchwire News Card PNG."""
+    W, H = 1080, 1350
+    cls = enriched["classification"]
+    accent = cls["accent"]
+    badge = cls["badge"]
+    title = clean_text(enriched.get("title", ""))
+    source = clean_text(enriched.get("source", "Matchwire")).upper()
+
+    img_paths = enriched.get("_image_paths") or []
+    src_img = None
+    for p in img_paths:
+        if Path(p).exists():
+            src_img = Image.open(p).convert("RGB")
+            break
+    if src_img is None:
+        src_img = Image.open(_build_stadium_fallback(accent)).convert("RGB")
+
+    canvas = Image.new("RGBA", (W, H), (7, 11, 17, 255))
+    hero = ImageOps.fit(src_img, (W, 700), method=Image.Resampling.LANCZOS, centering=(0.5, 0.22)).convert("RGBA")
+    canvas.alpha_composite(hero, (0, 0))
+
+    # Top masthead scrim + bottom velvety gradient into obsidian
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    do = ImageDraw.Draw(overlay)
+    for y in range(0, 160):
+        a = int(175 * (1 - y / 160) ** 1.3)
+        do.line((0, y, W, y), fill=(7, 11, 17, a))
+    for y in range(360, 710):
+        ratio = (y - 360) / 350.0
+        a = int(255 * (ratio ** 1.45))
+        do.line((0, y, W, y), fill=(7, 11, 17, a))
+    do.rectangle((0, 710, W, H), fill=(7, 11, 17, 255))
+    canvas = Image.alpha_composite(canvas, overlay)
+
+    d = ImageDraw.Draw(canvas)
+    d.rectangle((0, 0, W, 5), fill=(*accent, 255))
+
+    # Masthead: red live square + MATCHWIRE + source pill
+    d.rectangle((54, 46, 66, 58), fill=(220, 38, 38, 255))
+    _draw_tracked_text(d, (80, 38), "MATCHWIRE", load_font("black", 24), (246, 248, 251, 255), tracking=4)
+
+    tag_f = load_font("condensed", 21)
+    tb = d.textbbox((0, 0), source, font=tag_f)
+    tw = tb[2] - tb[0]
+    d.rounded_rectangle((W - 54 - tw - 30, 34, W - 54, 72), radius=6, fill=(10, 15, 24, 210), outline=(255, 255, 255, 45), width=1)
+    d.text((W - 54 - tw - 15, 41), source, font=tag_f, fill=(210, 220, 232, 255))
+
+    # Optional club crest medallion cleanly integrated on top-right fade
+    story_assets = enriched.get("_story_assets") or {}
+    crest_path = story_assets.get("crest_path")
+    club_name = story_assets.get("club_name") or ""
+    if crest_path and Path(crest_path).exists():
+        try:
+            crest_img = Image.open(crest_path).convert("RGBA")
+            _paste_crest_medallion(canvas, crest_img, x=W - 178, y=510, box_size=120, accent=accent, club_label=club_name)
+            d = ImageDraw.Draw(canvas)
+        except Exception:
+            pass
+
+    # Kicker + Headline
+    d.rectangle((54, 628, 114, 632), fill=(*accent, 255))
+    _draw_tracked_text(d, (128, 619), f"{badge}  •  BREAKING NEWS", load_font("condensed", 22), (*accent, 255), tracking=2)
+
+    h_font, h_lines, h_step = _fit_text_block(d, title, "black", (48, 43, 38, 34), W - 108, 3)
+    hy = 668
+    for line in h_lines:
+        d.text((54, hy), line, font=h_font, fill=(246, 248, 251, 255))
+        hy += h_step
+
+    # Story breakdown glass box right on the Status card
+    bullets = enriched.get("bullets") or []
+    summary_text = " ".join(bullets[:2]).strip() if bullets else clean_text(enriched.get("summary", ""))
+    if not summary_text or summary_text.lower() == title.lower():
+        paragraphs = enriched.get("paragraphs") or []
+        summary_text = paragraphs[0] if paragraphs else "Latest verified update from Matchwire Football News Desk."
+    if len(summary_text) > 250:
+        summary_text = summary_text[:247].rsplit(" ", 1)[0] + "..."
+
+    box_top = max(848, hy + 24)
+    box_bottom = 1236
+    d.rounded_rectangle((54, box_top, W - 54, box_bottom), radius=14, fill=(13, 20, 32, 245), outline=(255, 255, 255, 36), width=1)
+    d.rectangle((54, box_top + 14, 59, box_bottom - 14), fill=(*accent, 255))
+
+    _draw_tracked_text(d, (82, box_top + 24), "THE STORY", load_font("condensed", 20), (*accent, 255), tracking=2)
+    s_font, s_lines, s_step = _fit_text_block(d, summary_text, "medium", (31, 28, 25, 23), W - 168, 5)
+    sy = box_top + 62
+    for sline in s_lines:
+        d.text((82, sy), sline, font=s_font, fill=(224, 232, 242, 255))
+        sy += s_step
+
+    # Footer bar (WhatsApp / IG Status & Share attribution)
+    d.text((54, 1280), "MATCHWIRE  •  FOOTBALL NEWS DESK", font=load_font("condensed", 22), fill=(150, 166, 184, 255))
+    ch_txt = "@matchwirenews"
+    cb = d.textbbox((0, 0), ch_txt, font=load_font("bold", 24))
+    d.text((W - 54 - (cb[2] - cb[0]), 1277), ch_txt, font=load_font("bold", 24), fill=(*accent, 255))
+
+    canvas.convert("RGB").save(out_path, "PNG")
+    return out_path
 
 
 def main():
@@ -1788,7 +1889,7 @@ def main():
         voiceover = generate_voiceover(beats)
         if voiceover:
             print(f"🎙️ Sports anchor voiceover ready ({sum(voiceover['durations']):.1f}s across {len(beats)} beats)")
-        print(f"🎬 Rendering 433-Style Match Recap Short (1080x1920 @ {FPS}fps)...")
+        print(f"🎬 Rendering Matchwire Match Recap Short (1080x1920 @ {FPS}fps)...")
         total_dur = create_video(visuals, huds, accent, voiceover)
         print(f"✅ Matchwire Short ready: {OUTPUT} ({total_dur:.1f}s)")
         return
@@ -1823,6 +1924,9 @@ def main():
     cls = enriched["classification"]
     beats = enriched["beats"]
 
+    tg_card = render_news_telegram_card(enriched, Path("matchwire_tg_news.png"))
+    print(f"🖼️ Telegram Share Card ready: {tg_card}")
+
     Path("matchwire_latest.json").write_text(
         json.dumps(
             {
@@ -1834,6 +1938,7 @@ def main():
                 "badge": cls["badge"],
                 "hashtags": cls["hashtags"],
                 "tags": cls["tags"],
+                "tg_card": str(tg_card),
             },
             indent=2,
         )

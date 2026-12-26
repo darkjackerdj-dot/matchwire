@@ -794,16 +794,16 @@ async function saveYouTubeAckedKeys(env, keys) {
 
 async function triggerGitHubYouTubeWorkflow(env, queueLen, addedCount) {
   if (!env.GITHUB_WORKFLOW_TOKEN || queueLen <= 0) {
-    return;
+    return false;
   }
 
   const now = Date.now();
   const lastRaw = await env.MATCHWIRE_KV.get("last_gh_dispatch_at");
   const lastTs = lastRaw ? Number(lastRaw) : 0;
-  const minCooldownMs = addedCount > 0 ? 60 * 1000 : 5 * 60 * 1000;
+  const minCooldownMs = addedCount > 0 ? 30 * 1000 : 5 * 60 * 1000;
 
   if (Number.isFinite(lastTs) && now - lastTs < minCooldownMs) {
-    return;
+    return true;
   }
 
   try {
@@ -824,12 +824,15 @@ async function triggerGitHubYouTubeWorkflow(env, queueLen, addedCount) {
     if (resp.ok) {
       await env.MATCHWIRE_KV.put("last_gh_dispatch_at", String(now));
       console.log(`Triggered GitHub Actions workflow (${queueLen} queued, ${addedCount} new).`);
+      return true;
     } else {
       const errText = await resp.text();
       console.log(`GitHub dispatch failed: HTTP ${resp.status} ${errText}`);
+      return false;
     }
   } catch (error) {
     console.log(`GitHub dispatch error: ${error}`);
+    return false;
   }
 }
 
@@ -838,7 +841,7 @@ async function addToYouTubeQueue(env, articles) {
 
   if (!resetAfter) {
     console.log("YouTube queue reset timestamp missing; skipping queue additions.");
-    return;
+    return { queuedKeys: new Set(), dispatched: false };
   }
 
   const freshArticles = articles.filter((article) =>
@@ -848,9 +851,11 @@ async function addToYouTubeQueue(env, articles) {
   const queue = await getYouTubeQueue(env);
   const ackedKeys = new Set(await getYouTubeAckedKeys(env));
   const existing = new Set(queue.map((article) => article.key));
+  const queuedKeys = new Set();
   let addedCount = 0;
 
   for (const article of freshArticles) {
+    queuedKeys.add(article.key);
     if (existing.has(article.key) || ackedKeys.has(article.key)) continue;
 
     queue.push({
@@ -858,6 +863,7 @@ async function addToYouTubeQueue(env, articles) {
       title: article.title,
       source: article.source,
       link: article.link,
+      summary: article.summary || "",
       published: article.published,
       image: article.image || null,
       queued_at: new Date().toISOString(),
@@ -873,7 +879,8 @@ async function addToYouTubeQueue(env, articles) {
     `YouTube queue: ${queue.length} stories stored; ${freshArticles.length} passed freshness filter; ${addedCount} added`
   );
 
-  await triggerGitHubYouTubeWorkflow(env, queue.length, addedCount);
+  const dispatched = await triggerGitHubYouTubeWorkflow(env, queue.length, addedCount);
+  return { queuedKeys, dispatched };
 }
 
 async function processNews(env) {
@@ -915,8 +922,8 @@ async function processNews(env) {
 
   console.log(`New articles: ${newArticles.length}`);
 
-  // Queue eligible articles independently of the general
-  // seen_news tracker, but only after the reset timestamp.
+  // Queue ALL Telegram-eligible articles across all sources for YouTube + Status Card delivery
+  let queueResult = { queuedKeys: new Set(), dispatched: false };
   try {
     const resetAfter = await env.MATCHWIRE_KV.get(
       "youtube_queue_reset_after"
@@ -924,14 +931,6 @@ async function processNews(env) {
 
     const youtubeArticles = resetAfter
       ? articles
-          .filter((article) =>
-            [
-              "BBC Sport",
-              "ESPN",
-              "The Guardian",
-              "SoccerNews",
-            ].includes(article.source)
-          )
           .filter((article) =>
             isFreshYouTubeArticle(article, resetAfter)
           )
@@ -943,7 +942,7 @@ async function processNews(env) {
           }))
       : [];
 
-    await addToYouTubeQueue(env, youtubeArticles);
+    queueResult = await addToYouTubeQueue(env, youtubeArticles);
 
     console.log(
       `YouTube queue candidates: ${youtubeArticles.length}`
@@ -956,29 +955,37 @@ async function processNews(env) {
 
   for (const article of toSend) {
     let channelSent = false;
+    const handledByActions =
+      queueResult.dispatched && queueResult.queuedKeys.has(article.key);
 
-    // Post to the official Matchwire News channel
-    try {
-      const channelResult = await sendArticle(
-        env,
-        CHANNEL_USERNAME,
-        article
-      );
-
-      if (channelResult.ok) {
-        channelSent = true;
-        console.log(
-          `Channel post sent: ${article.title}`
+    if (handledByActions) {
+      // GitHub Actions posts the Status-Ready Matchwire Card + YouTube Short to CHANNEL_USERNAME
+      channelSent = true;
+      console.log(`Queued for Status Card + YouTube: ${article.title}`);
+    } else {
+      // Fallback: post rich story text + photo directly to Matchwire News channel
+      try {
+        const channelResult = await sendArticle(
+          env,
+          CHANNEL_USERNAME,
+          article
         );
-      } else {
+
+        if (channelResult.ok) {
+          channelSent = true;
+          console.log(
+            `Channel post sent: ${article.title}`
+          );
+        } else {
+          console.log(
+            `Channel send failed: ${channelResult.description}`
+          );
+        }
+      } catch (error) {
         console.log(
-          `Channel send failed: ${channelResult.description}`
+          `Channel Telegram error: ${error}`
         );
       }
-    } catch (error) {
-      console.log(
-        `Channel Telegram error: ${error}`
-      );
     }
 
     // Send to active bot subscribers
