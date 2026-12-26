@@ -6,7 +6,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 MAX_STORY_AGE_HOURS = 12
-MIN_MAIN_NEWS_SCORE = 6
+MIN_MAIN_NEWS_SCORE = 10
 EVENT_DEDUP_WINDOW_HOURS = 48
 
 # Rumours, gossip, and speculative stories are skipped for YouTube Shorts
@@ -36,13 +36,19 @@ RUMOUR_PHRASES = (
     "eyeing",
     "monitoring",
     "plotting",
+    "considering",
     "considering bid",
     "targeting",
+    "targets",
     "tipped to",
     "urged to",
     "told to",
     "keen on",
     "open to move",
+    "plans to",
+    "agent",
+    "meets",
+    "demands emerge",
     "reports suggest",
     "reports claim",
 )
@@ -71,14 +77,22 @@ LOW_VALUE_PHRASES = (
     "matchday live",
     "buildup",
     "as it happened",
+    "tell us your stories",
+    "cult heroes",
+    "alternative",
+    "urges",
+    "dreaming of",
+    "teething troubles",
+    "salvage",
     "minute-by-minute",
     "how to watch",
     "tv channel",
     "live stream",
     "kick-off time",
     "kickoff time",
-    "odds",
-    "betting",
+    "odds:",
+    "betting odds",
+    "betting tips",
     "best bets",
     "fantasy",
     "fpl",
@@ -165,33 +179,29 @@ MAJOR_CLUBS = (
     "spurs",
     "newcastle",
     "aston villa",
-    "west ham",
-    "everton",
-    "brighton",
-    "nottingham forest",
     "real madrid",
     "barcelona",
     "barca",
     "atletico madrid",
     "bayern",
+    "bayern munich",
     "borussia dortmund",
     "dortmund",
     "psg",
     "paris saint-germain",
     "juventus",
     "inter milan",
-    "inter",
     "ac milan",
-    "milan",
-    "napoli",
-    "roma",
-    "leverkusen",
-    "benfica",
-    "porto",
-    "ajax",
-    "inter miami",
-    "al-hilal",
     "al-nassr",
+    "al nassr",
+    "inter miami",
+    "argentina",
+    "brazil",
+    "england",
+    "france",
+    "spain",
+    "portugal",
+    "germany",
 )
 
 MAJOR_FIGURES = (
@@ -201,8 +211,10 @@ MAJOR_FIGURES = (
     "vinicius",
     "bellingham",
     "yamal",
+    "lamine yamal",
     "messi",
     "ronaldo",
+    "cristiano ronaldo",
     "palmer",
     "saka",
     "rodri",
@@ -223,8 +235,9 @@ MAJOR_FIGURES = (
     "tuchel",
     "klopp",
     "mourinho",
+    "luis enrique",
     "neymar",
-    "enzo",
+    "richarlison",
     "odegaard",
     "rice",
     "foden",
@@ -263,7 +276,15 @@ HARD_NEWS_SIGNALS = (
     "contract",
     "extension",
     "deal agreed",
+    "deal",
+    "move",
     "agrees",
+    "agree",
+    "scores",
+    "scored",
+    "record",
+    "milestone",
+    "cup",
     "beats",
     "beat",
     "defeats",
@@ -401,6 +422,9 @@ def evaluate_main_football_news(
     if "/live/" in link_lower or title.lower().endswith("– live") or title.lower().endswith("- live"):
         return False, 0, "Live blog URL/headline filtered"
 
+    if "?" in title or title.lower().startswith(("how ", "why ", "what ", "who ")):
+        return False, 0, "Question/opinion/feature headline filtered"
+
     age = story_age_hours(story)
     if age is not None and age > max_age_hours:
         return False, 0, f"Stale story ({age:.1f}h old > {max_age_hours}h)"
@@ -429,9 +453,12 @@ def evaluate_main_football_news(
     if comp_hits == 0 and club_hits == 0 and figure_hits == 0:
         return False, 0, "No major football club, star, or competition detected"
 
+    if signal_hits == 0:
+        return False, 0, "No major news event signal (not a main match/transfer/injury/record)"
+
     score += min(comp_hits, 2) * 4
-    score += min(club_hits, 2) * 3
-    score += min(figure_hits, 2) * 2
+    score += min(club_hits, 2) * 4
+    score += min(figure_hits, 2) * 4
     score += min(signal_hits, 3) * 3
     score += SOURCE_BONUS.get(source, 0)
 
