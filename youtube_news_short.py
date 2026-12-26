@@ -29,8 +29,8 @@ HEIGHT = 1920
 FPS = 30
 XFADE_DUR = 0.35
 
-TTS_VOICE = "en-GB-RyanNeural"
-TTS_RATE = "+9%"
+TTS_VOICES = ("en-US-AndrewNeural", "en-US-BrianNeural", "en-GB-RyanNeural")
+TTS_RATE = "+0%"
 
 OUTPUT = "matchwire_news_short.mp4"
 BGM_PATH = Path(__file__).resolve().parent / "music" / "matchwire_bgm.mp3"
@@ -694,11 +694,25 @@ def get_latest_news() -> dict:
 
 def _clean_for_speech(text: str) -> str:
     text = clean_text(text)
+    # Remove parenthetical multi-currency conversions like ", (£10m, $13m)" so TTS flows naturally
+    text = re.sub(r"\s*,?\s*\([^)]*[£€$][^)]*\)", "", text)
+    # Expand currency shorthand into natural spoken words
+    text = re.sub(r"€\s*(\d+(?:\.\d+)?)\s*m\b", r"\1 million euros", text, flags=re.I)
+    text = re.sub(r"£\s*(\d+(?:\.\d+)?)\s*m\b", r"\1 million pounds", text, flags=re.I)
+    text = re.sub(r"\$\s*(\d+(?:\.\d+)?)\s*m\b", r"\1 million dollars", text, flags=re.I)
+    text = re.sub(r"€\s*(\d+(?:\.\d+)?)\s*(million|billion)\b", r"\1 \2 euros", text, flags=re.I)
+    text = re.sub(r"£\s*(\d+(?:\.\d+)?)\s*(million|billion)\b", r"\1 \2 pounds", text, flags=re.I)
+    text = re.sub(r"\$\s*(\d+(?:\.\d+)?)\s*(million|billion)\b", r"\1 \2 dollars", text, flags=re.I)
+    text = re.sub(r"€\s*(\d+(?:\.\d+)?)", r"\1 euros", text)
+    text = re.sub(r"£\s*(\d+(?:\.\d+)?)", r"\1 pounds", text)
+    text = re.sub(r"\$\s*(\d+(?:\.\d+)?)", r"\1 dollars", text)
+
     replacements = (
         (r"\bvs\.?\b", "versus"),
         (r"\bv\b", "versus"),
         (r"\bMan Utd\b", "Manchester United"),
         (r"\bMan City\b", "Manchester City"),
+        (r"\bSuper Lig\b", "Super League"),
         (r"\bU\.S\.\b", "US"),
         (r"\bEFL\b", "E F L"),
         (r"\bUWCL\b", "Women's Champions League"),
@@ -707,8 +721,10 @@ def _clean_for_speech(text: str) -> str:
     )
     for pat, repl in replacements:
         text = re.sub(pat, repl, text, flags=re.I)
-    text = text.replace("...", ".").strip(" '\"“”‘’")
-    return re.sub(r"\s+", " ", text).strip()
+    text = text.replace('"', "").replace("“", "").replace("”", "")
+    text = text.replace("—", ", ").replace("–", ", ").replace("...", ".")
+    text = re.sub(r"\s+,", ",", text)
+    return re.sub(r"\s+", " ", text).strip(" '\"‘’")
 
 
 def _probe_duration(media_path: Path) -> float:
@@ -725,29 +741,39 @@ def _probe_duration(media_path: Path) -> float:
     return float(out)
 
 
-async def _synth_clip(text: str, out_path: Path) -> None:
+async def _synth_clip(text: str, out_path: Path, voice: str) -> None:
     import edge_tts
 
-    comm = edge_tts.Communicate(text, TTS_VOICE, rate=TTS_RATE)
+    comm = edge_tts.Communicate(text, voice, rate=TTS_RATE)
     await comm.save(str(out_path))
 
 
 def generate_voiceover(beats: list[dict]) -> dict | None:
-    """Synthesize British sports-anchor narration per beat so cuts lock to speech."""
+    """Synthesize clear studio narration per beat with automatic voice fallback."""
     paths = [Path(f"matchwire_vo_{i}.mp3") for i in range(len(beats))]
     try:
         import edge_tts  # noqa: F401
-
-        async def _run_all():
-            for beat, path in zip(beats, paths):
-                await _synth_clip(beat["speech"], path)
-
-        asyncio.run(_run_all())
-        durations = [_probe_duration(p) for p in paths]
-        return {"paths": paths, "durations": durations}
     except Exception as exc:
-        print(f"⚠️ Voiceover skipped (falling back to BGM only): {exc}")
+        print(f"⚠️ Voiceover skipped (edge-tts unavailable): {exc}")
         return None
+
+    last_err = None
+    for voice in TTS_VOICES:
+        try:
+            async def _run_all():
+                for beat, path in zip(beats, paths):
+                    await _synth_clip(beat["speech"], path, voice)
+
+            asyncio.run(_run_all())
+            durations = [_probe_duration(p) for p in paths]
+            print(f"🎙️ Voice ready ({voice})")
+            return {"paths": paths, "durations": durations}
+        except Exception as exc:
+            last_err = exc
+            print(f"⚠️ Voice {voice} failed ({exc}), trying fallback...")
+
+    print(f"⚠️ All TTS voices failed (falling back to BGM only): {last_err}")
+    return None
 
 
 # ==========================================
@@ -1244,36 +1270,45 @@ def create_video(visuals: list[dict], huds: list[dict], accent: tuple[int, int, 
         f"[{cur_v}][pbar]overlay=x='-{WIDTH}+{WIDTH}*(t/{total_dur})':y=0:shortest=1,format=yuv420p[outv]",
     ]
 
-    # Audio mixing (per-beat delayed Voiceover + Sidechain-Ducked BGM)
+    # Audio mixing (Studio Stereo Voiceover + Cleanly Carved & Ducked BGM)
     map_args = ["-map", "[outv]"]
     if voiceover:
         vo_labels = []
         for i, v_idx in enumerate(vo_indices):
-            delay_ms = int(round((beat_starts[i] + (0.25 if i == 0 else 0.35)) * 1000))
-            filters.append(f"[{v_idx}:a]adelay={delay_ms}|{delay_ms},aresample=44100[vo_a_{i}]")
+            delay_ms = int(round((beat_starts[i] + (0.20 if i == 0 else 0.30)) * 1000))
+            filters.append(
+                f"[{v_idx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"adelay={delay_ms}:all=1[vo_a_{i}]"
+            )
             vo_labels.append(f"[vo_a_{i}]")
 
         vo_mix_inputs = "".join(vo_labels)
-        filters.append(f"{vo_mix_inputs}amix=inputs={len(vo_labels)}:normalize=0,volume=1.6,apad=whole_dur={total_dur}[voice_raw]")
+        filters.append(
+            f"{vo_mix_inputs}amix=inputs={len(vo_labels)}:normalize=0,"
+            f"highpass=f=85,equalizer=f=3200:t=q:w=1.2:g=2.5,"
+            f"dynaudnorm=f=150:g=11:p=0.88,aresample=44100,apad=whole_dur={total_dur}[voice_raw]"
+        )
 
         if bgm_idx is not None:
             filters += [
                 "[voice_raw]asplit=2[voice_sc][voice_mix]",
-                f"[{bgm_idx}:a]aresample=44100,volume=0.25,atrim=duration={total_dur},"
+                f"[{bgm_idx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"equalizer=f=1800:t=q:w=1.2:g=-4,volume=0.13,atrim=duration={total_dur},"
                 f"afade=t=in:st=0:d=0.6,afade=t=out:st={max(0.5, total_dur - 1.5)}:d=1.5[bgm_trim]",
-                "[bgm_trim][voice_sc]sidechaincompress=threshold=0.015:ratio=5:attack=35:release=350:makeup=1[bgm_duck]",
+                "[bgm_trim][voice_sc]sidechaincompress=threshold=0.012:ratio=6:attack=25:release=380:makeup=1[bgm_duck]",
                 "[bgm_duck][voice_mix]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[outa]",
             ]
         else:
             filters.append("[voice_raw]alimiter=limit=0.95[outa]")
-        map_args += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
+        map_args += ["-map", "[outa]", "-c:a", "aac", "-ar", "44100", "-b:a", "192k"]
 
     elif bgm_idx is not None:
         filters.append(
-            f"[{bgm_idx}:a]volume=0.22,atrim=duration={total_dur},"
+            f"[{bgm_idx}:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"volume=0.20,atrim=duration={total_dur},"
             f"afade=t=in:st=0:d=0.8,afade=t=out:st={max(0.5, total_dur - 1.6)}:d=1.6[outa]"
         )
-        map_args += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
+        map_args += ["-map", "[outa]", "-c:a", "aac", "-ar", "44100", "-b:a", "192k"]
 
     command = [
         "ffmpeg",
