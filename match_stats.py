@@ -1,5 +1,7 @@
 import json
 import os
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -602,13 +604,23 @@ def send_telegram_photo(card_path: Path, caption: str, bot_token: str, chat_id: 
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-        return bool(res.get("ok"))
-    except Exception as exc:
-        print(f"⚠️ Telegram photo send failed: {exc}")
-        return False
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            return bool(res.get("ok"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                return False
+            print(f"⚠️ Telegram photo send failed: {exc}")
+            return False
+        except Exception as exc:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            print(f"⚠️ Telegram photo send failed: {exc}")
+            return False
+    return False
 
 
 def send_match_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id: str = "@matchwirenews", youtube_url: str | None = None) -> bool:
