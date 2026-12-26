@@ -16,23 +16,21 @@ from news_filter import (
     clean_text,
     classify_story,
     evaluate_main_football_news,
+    MAJOR_CLUBS,
+    MAJOR_FIGURES,
 )
 
 # ==========================================
-# MATCHWIRE — STUDIO BROADCAST SHORT v3
+# MATCHWIRE — STUDIO BROADCAST v4 (STORYTELLER)
 # ==========================================
 
 WIDTH = 1080
 HEIGHT = 1920
 FPS = 30
-
-DEFAULT_D1 = 7.5
-DEFAULT_D2 = 8.5
-DEFAULT_D3 = 5.0
-XFADE_DUR = 0.45
+XFADE_DUR = 0.35
 
 TTS_VOICE = "en-GB-RyanNeural"
-TTS_RATE = "+6%"
+TTS_RATE = "+9%"
 
 OUTPUT = "matchwire_news_short.mp4"
 BGM_PATH = Path(__file__).resolve().parent / "music" / "matchwire_bgm.mp3"
@@ -93,7 +91,14 @@ BOILERPLATE_PATTERNS = (
     "listen to",
     "watch:",
     "javascript",
+    "download the",
+    "bbc sport app",
+    "comments can not be loaded",
+    "last updated",
+    "published",
 )
+
+HIGHLIGHT_ENTITIES = {w.lower() for w in (MAJOR_CLUBS + MAJOR_FIGURES)}
 
 
 def load_font(weight: str, size: int) -> ImageFont.FreeTypeFont:
@@ -104,16 +109,17 @@ def load_font(weight: str, size: int) -> ImageFont.FreeTypeFont:
 
 
 # ==========================================
-# ARTICLE PARSING & ENRICHMENT
+# FULL ARTICLE EXTRACTION (HTML + ESPN API)
 # ==========================================
 
 class _ArticleHTMLParser(HTMLParser):
-    """Lightweight HTML parser to extract meta tags, JSON-LD, and lead paragraphs."""
+    """Extract meta tags, JSON-LD, inline images, and all article <p> paragraphs."""
 
     def __init__(self):
         super().__init__()
         self.meta: dict[str, str] = {}
         self.paragraphs: list[str] = []
+        self.images: list[str] = []
         self.json_ld: list[str] = []
         self._in_p = False
         self._in_ld = False
@@ -129,6 +135,12 @@ class _ArticleHTMLParser(HTMLParser):
             content = attr_map.get("content", "").strip()
             if key and content and key not in self.meta:
                 self.meta[key] = html.unescape(content)
+            return
+
+        if tag == "img" and self._in_skip == 0:
+            src = (attr_map.get("src") or attr_map.get("data-src") or "").strip()
+            if src:
+                self.images.append(html.unescape(src))
             return
 
         if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption"):
@@ -168,19 +180,38 @@ class _ArticleHTMLParser(HTMLParser):
             self._buf.append(data)
 
 
-def _is_valid_summary_sentence(text: str, title: str) -> bool:
-    if len(text) < 42 or len(text) > 360:
+def _is_valid_paragraph(text: str, title: str) -> bool:
+    if len(text) < 40 or len(text) > 550:
+        return False
+    if text.count("|") >= 2:
         return False
     lower = text.lower()
-    if any(pat in lower for pat in BOILERPLATE_PATTERNS):
+    if any(pat in lower for pat in BOILERPLATE_PATTERNS) or any(nav in lower for nav in ("live scores", "top scorers", "mail us", "premier league table")):
         return False
     if lower.strip(" .:-") == title.lower().strip(" .:-"):
         return False
     return True
 
 
-def _extract_json_ld_fields(json_blobs: list[str]) -> tuple[str | None, str | None]:
-    image_url = None
+def _image_dedup_key(url: str) -> str:
+    # Collapse different sizes of same BBC/Guardian/ESPN photo into one key
+    m = re.search(r"([a-f0-9-]{16,})", url.lower())
+    if m:
+        return m.group(1)
+    return url.split("?")[0].rsplit("/", 1)[-1].lower()
+
+
+def _is_good_image_url(url: str) -> bool:
+    low = url.lower()
+    if not low.startswith(("http://", "https://")):
+        return False
+    if any(bad in low for bad in ("logo", "icon", "avatar", "sprite", "favicon", "placeholder", "default-image", "width=140", "width=300", "/240/", "/320/", "overlay", ".svg", ".gif")):
+        return False
+    return True
+
+
+def _extract_json_ld_fields(json_blobs: list[str]) -> tuple[list[str], str | None]:
+    images: list[str] = []
     desc = None
     for blob in json_blobs:
         try:
@@ -193,28 +224,56 @@ def _extract_json_ld_fields(json_blobs: list[str]) -> tuple[str | None, str | No
                 continue
             if not desc and isinstance(item.get("description"), str):
                 desc = clean_text(item["description"])
-            if not image_url:
-                img = item.get("image")
-                if isinstance(img, str):
-                    image_url = html.unescape(img.strip())
-                elif isinstance(img, dict) and isinstance(img.get("url"), str):
-                    image_url = html.unescape(img["url"].strip())
-                elif isinstance(img, list) and img:
-                    first = img[0]
-                    if isinstance(first, str):
-                        image_url = html.unescape(first.strip())
-                    elif isinstance(first, dict) and isinstance(first.get("url"), str):
-                        image_url = html.unescape(first["url"].strip())
-    return image_url, desc
+            img = item.get("image")
+            if isinstance(img, str):
+                images.append(html.unescape(img.strip()))
+            elif isinstance(img, dict) and isinstance(img.get("url"), str):
+                images.append(html.unescape(img["url"].strip()))
+            elif isinstance(img, list):
+                for entry in img:
+                    if isinstance(entry, str):
+                        images.append(html.unescape(entry.strip()))
+                    elif isinstance(entry, dict) and isinstance(entry.get("url"), str):
+                        images.append(html.unescape(entry["url"].strip()))
+    return images, desc
 
 
-def _fetch_espn_api_details(article_url: str, title: str) -> dict:
-    """Fallback for ESPN articles where HTML scraping hits Akamai HTTP 202."""
-    out = {"image": None, "summary": ""}
+def _fetch_espn_full_article(article_url: str, title: str) -> dict:
+    """Fetch complete ESPN article body + multiple images via ESPN content/site APIs."""
+    out = {"images": [], "paragraphs": []}
     id_match = re.search(r"/id/(\d+)", article_url or "")
     story_id = id_match.group(1) if id_match else None
-    norm_target = clean_text(title).lower()
 
+    if story_id:
+        try:
+            req = urllib.request.Request(
+                f"https://content.core.api.espn.com/v1/sports/news/{story_id}",
+                headers={"User-Agent": BROWSER_HEADERS["User-Agent"], "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            headlines = data.get("headlines") or []
+            if headlines:
+                h = headlines[0]
+                for im in h.get("images") or []:
+                    u = im.get("url")
+                    if u and _is_good_image_url(u):
+                        out["images"].append(u)
+                story_html = h.get("story") or ""
+                if story_html:
+                    p = _ArticleHTMLParser()
+                    p.feed(story_html)
+                    out["paragraphs"] = [para for para in p.paragraphs if _is_valid_paragraph(para, title)]
+                desc = clean_text(h.get("description") or "")
+                if desc and not out["paragraphs"]:
+                    out["paragraphs"] = [desc]
+                if out["paragraphs"] or out["images"]:
+                    return out
+        except Exception:
+            pass
+
+    # Secondary fallback via site API list
+    norm_target = clean_text(title).lower()
     try:
         req = urllib.request.Request(
             "https://site.api.espn.com/apis/site/v2/sports/soccer/all/news?limit=50",
@@ -227,10 +286,13 @@ def _fetch_espn_api_details(article_url: str, title: str) -> dict:
             headline = clean_text(item.get("headline", "")).lower()
             if not ((story_id and story_id in web_url) or (norm_target and norm_target == headline)):
                 continue
-            images = item.get("images") or []
-            if images and isinstance(images[0], dict):
-                out["image"] = images[0].get("url")
-            out["summary"] = clean_text(item.get("description", ""))
+            for im in item.get("images") or []:
+                u = im.get("url")
+                if u and _is_good_image_url(u):
+                    out["images"].append(u)
+            desc = clean_text(item.get("description", ""))
+            if desc:
+                out["paragraphs"].append(desc)
             return out
     except Exception:
         pass
@@ -238,19 +300,37 @@ def _fetch_espn_api_details(article_url: str, title: str) -> dict:
 
 
 def fetch_article_details(article_url: str, title: str) -> dict:
-    """Fetch article page once to retrieve high-res image and clean summary paragraphs."""
-    result = {"image": None, "summary": "", "bullets": []}
+    """Fetch complete article paragraphs + up to 3 distinct high-res images."""
+    result: dict = {"images": [], "paragraphs": []}
     if not article_url:
         return result
 
     raw_html = ""
-    try:
-        req = urllib.request.Request(article_url, headers=BROWSER_HEADERS)
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            if getattr(resp, "status", 200) == 200:
-                raw_html = resp.read(1_500_000).decode("utf-8", errors="ignore")
-    except Exception as exc:
-        print(f"⚠️ Article page fetch skipped: {exc}")
+    if "espn." not in article_url.lower():
+        try:
+            req = urllib.request.Request(article_url, headers=BROWSER_HEADERS)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    raw_html = resp.read(1_800_000).decode("utf-8", errors="ignore")
+        except Exception as exc:
+            print(f"⚠️ Article page fetch skipped: {exc}")
+
+    seen_img_keys: set[str] = set()
+
+    def _add_image(u: str):
+        if not u:
+            return
+        if u.startswith("//"):
+            u = "https:" + u
+        elif u.startswith("/"):
+            u = urljoin(article_url, u)
+        u = html.unescape(u.strip())
+        if not _is_good_image_url(u):
+            return
+        k = _image_dedup_key(u)
+        if k not in seen_img_keys:
+            seen_img_keys.add(k)
+            result["images"].append(u)
 
     if raw_html:
         parser = _ArticleHTMLParser()
@@ -259,21 +339,15 @@ def fetch_article_details(article_url: str, title: str) -> dict:
         except Exception:
             pass
 
-        ld_image, ld_desc = _extract_json_ld_fields(parser.json_ld)
-
+        ld_imgs, ld_desc = _extract_json_ld_fields(parser.json_ld)
         for key in ("og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"):
-            candidate = parser.meta.get(key)
-            if candidate:
-                if candidate.startswith("//"):
-                    candidate = "https:" + candidate
-                elif candidate.startswith("/"):
-                    candidate = urljoin(article_url, candidate)
-                if not any(bad in candidate.lower() for bad in ("logo", "favicon", "placeholder", "default-image")):
-                    result["image"] = html.unescape(candidate)
-                    break
-
-        if not result["image"] and ld_image:
-            result["image"] = urljoin(article_url, ld_image)
+            _add_image(parser.meta.get(key, ""))
+        for u in ld_imgs:
+            _add_image(u)
+        for u in parser.images:
+            _add_image(u)
+            if len(result["images"]) >= 4:
+                break
 
         meta_desc = clean_text(
             parser.meta.get("og:description")
@@ -283,102 +357,203 @@ def fetch_article_details(article_url: str, title: str) -> dict:
             or ""
         )
 
-        candidates: list[str] = []
-        if _is_valid_summary_sentence(meta_desc, title):
-            candidates.append(meta_desc)
+        paras: list[str] = []
+        for p_text in parser.paragraphs[:30]:
+            if _is_valid_paragraph(p_text, title):
+                paras.append(p_text)
+        if not paras and _is_valid_paragraph(meta_desc, title):
+            paras.append(meta_desc)
+        result["paragraphs"] = paras
 
-        def _too_similar(a: str, b: str) -> bool:
-            ta = {w for w in re.findall(r"[a-z0-9]+", a.lower()) if len(w) > 3}
-            tb = {w for w in re.findall(r"[a-z0-9]+", b.lower()) if len(w) > 3}
-            if not ta or not tb:
-                return False
-            return (len(ta & tb) / len(ta | tb)) >= 0.45
-
-        for para in parser.paragraphs[:15]:
-            if _is_valid_summary_sentence(para, title):
-                if not any(_too_similar(para, existing) for existing in candidates):
-                    candidates.append(para)
-            if len(candidates) >= 3:
-                break
-
-        result["summary"] = candidates[0] if candidates else ""
-        result["bullets"] = _format_bullets(candidates)
-
-    if (not result["image"] or not result["bullets"]) and "espn." in article_url.lower():
-        espn_info = _fetch_espn_api_details(article_url, title)
-        if not result["image"] and espn_info.get("image"):
-            result["image"] = espn_info["image"]
-        if not result["summary"] and espn_info.get("summary"):
-            result["summary"] = espn_info["summary"]
-            result["bullets"] = _format_bullets([espn_info["summary"]])
+    if "espn." in article_url.lower() or not result["paragraphs"]:
+        espn_info = _fetch_espn_full_article(article_url, title)
+        for u in espn_info.get("images", []):
+            _add_image(u)
+        if not result["paragraphs"] and espn_info.get("paragraphs"):
+            result["paragraphs"] = espn_info["paragraphs"]
 
     return result
 
 
-def _truncate_sentence(text: str, max_chars: int = 210) -> str:
+# ==========================================
+# FULL NEWS CONDENSED STORYTELLER (RAF TALKS STYLE)
+# ==========================================
+
+def _token_similarity(a: str, b: str) -> float:
+    ta = {w for w in re.findall(r"[a-z0-9]+", a.lower()) if len(w) > 3}
+    tb = {w for w in re.findall(r"[a-z0-9]+", b.lower()) if len(w) > 3}
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def _trim_sentence(text: str, max_chars: int = 185) -> str:
     text = clean_text(text)
     if len(text) <= max_chars:
         return text
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    if sentences and 40 <= len(sentences[0]) <= max_chars:
-        return sentences[0]
     cut = text[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
     return cut + "..."
 
 
-def _format_bullets(paragraphs: list[str]) -> list[str]:
-    bullets: list[str] = []
+def _score_sentence(sentence: str, idx: int) -> int:
+    low = sentence.lower()
+    score = 0
+    if idx <= 2:
+        score += 4
+    if re.search(r"(\d+|£|€|\$|million|billion|percent|%)", low):
+        score += 4
+    if any(q in sentence for q in ('"', "“", "”", "'said", "said ", "added", "confirmed", "revealed", "insisted")):
+        score += 3
+    if any(k in low for k in ("contract", "deal", "fee", "loan", "injury", "return", "goal", "goals", "win", "defeat", "semi-final", "final", "table", "title", "january", "summer", "next", "season", "manager")):
+        score += 2
+    if 55 <= len(sentence) <= 175:
+        score += 2
+    return score
+
+
+def _beat_labels_for_category(badge: str) -> tuple[str, str, str, str]:
+    if "TRANSFER" in badge:
+        return "THE DEAL", "KEY DETAILS", "THE IMPACT", "Smart move or risky signing?"
+    if "INJURY" in badge:
+        return "THE UPDATE", "RECOVERY TIMELINE", "SQUAD IMPACT", "How big a miss is this?"
+    if "MANAGER" in badge:
+        return "THE NEWS", "INSIDE DETAILS", "WHAT'S NEXT", "Right call by the club?"
+    if "MATCH" in badge:
+        return "WHAT HAPPENED", "KEY MOMENT", "THE BIG PICTURE", "Fair result? Drop your take!"
+    return "THE STORY", "KEY DETAILS", "WHAT IT MEANS", "What do you think? Comment below!"
+
+
+def build_story_beats(article: dict) -> dict:
+    """Distill full article into fast-paced Hook + 3 Story Beats + Debate Outro."""
+    title = clean_text(article["title"])
+    source = clean_text(article["source"])
+    cls = article["classification"]
+    badge = cls["badge"]
+    paragraphs = article.get("paragraphs") or []
+
+    # Flatten clean sentences from the full article
+    all_sentences: list[str] = []
     for para in paragraphs:
-        sentences = re.split(r"(?<=[.!?])\s+", clean_text(para))
-        for sentence in sentences:
-            if len(sentence) < 32:
+        for s in re.split(r"(?<=[.!?])\s+", clean_text(para)):
+            if 38 <= len(s) <= 230 and not any(b in s.lower() for b in BOILERPLATE_PATTERNS):
+                all_sentences.append(s)
+
+    selected: list[str] = []
+    if all_sentences:
+        # Always include the lead sentence first
+        lead = all_sentences[0]
+        selected.append(lead)
+
+        # Rank remaining sentences across the article for numbers, quotes, and next-step context
+        ranked = sorted(
+            enumerate(all_sentences[1:], start=1),
+            key=lambda item: _score_sentence(item[1], item[0]),
+            reverse=True,
+        )
+        picked_indices = [0]
+        for orig_idx, sent in ranked:
+            if any(_token_similarity(sent, prev) >= 0.42 for prev in selected):
                 continue
-            bullets.append(_truncate_sentence(sentence, 210))
-            if len(bullets) >= 3:
-                return bullets
-    return bullets
+            selected.append(sent)
+            picked_indices.append(orig_idx)
+            if len(selected) >= 3:
+                break
 
+        # Order selected beats chronologically as they appear in the article
+        ordered_pairs = sorted(zip(picked_indices, selected), key=lambda x: x[0])
+        selected = [_trim_sentence(s, 185) for _, s in ordered_pairs]
+    elif article.get("summary"):
+        selected = [_trim_sentence(article["summary"], 185)]
+    else:
+        selected = [f"{source} has broken major football news regarding this developing story."]
 
-def _download_image(url: str, referer: str | None = None) -> Path | None:
-    if not url:
-        return None
-    clean_url = html.unescape(str(url)).strip()
-    if clean_url.startswith("//"):
-        clean_url = "https:" + clean_url
+    l1, l2, l3, debate_q = _beat_labels_for_category(badge)
+    beat_labels = [l1, l2, l3]
 
-    headers = {
-        "User-Agent": BROWSER_HEADERS["User-Agent"],
-        "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
+    # Build spoken Hook (Beat 0)
+    hook_prefix = {
+        "TRANSFER UPDATE": "Big transfer news.",
+        "MATCH REPORT": "Full-time football update.",
+        "INJURY & TEAM NEWS": "Major team news just in.",
+        "MANAGERIAL NEWS": "Breaking managerial news.",
+    }.get(badge, "Latest football news.")
+
+    beats = [
+        {
+            "kind": "hook",
+            "label": badge,
+            "text": title,
+            "speech": f"{hook_prefix} {_clean_for_speech(title)}.",
+        }
+    ]
+
+    for idx, sent in enumerate(selected[:3]):
+        beats.append({
+            "kind": "story",
+            "step": idx + 1,
+            "total_steps": len(selected[:3]),
+            "label": beat_labels[idx],
+            "text": sent,
+            "speech": _clean_for_speech(sent),
+        })
+
+    beats.append({
+        "kind": "outro",
+        "label": "JOIN THE DEBATE",
+        "text": debate_q,
+        "speech": f"{_clean_for_speech(debate_q)} Follow Matchwire for daily football updates.",
+    })
+
+    return {
+        "beats": beats,
+        "summary": selected[0],
+        "bullets": selected,
+        "debate_question": debate_q,
     }
-    if referer:
-        headers["Referer"] = referer
 
-    try:
-        req = urllib.request.Request(clean_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=14) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if ctype and not ctype.startswith("image/"):
-                return None
-            data = resp.read(10 * 1024 * 1024)
 
-        out_path = Path("matchwire_article_image.jpg")
-        out_path.write_bytes(data)
+def _download_images(urls: list[str], referer: str, accent: tuple[int, int, int]) -> list[Path]:
+    saved: list[Path] = []
+    for idx, url in enumerate(urls[:5]):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": BROWSER_HEADERS["User-Agent"],
+                    "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
+                    "Referer": referer,
+                },
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and not ctype.startswith("image/"):
+                    continue
+                data = resp.read(10 * 1024 * 1024)
 
-        with Image.open(out_path) as im:
-            im_rgb = im.convert("RGB")
-            w, h = im_rgb.size
-            if w < 300 or h < 180:
-                print(f"⚠️ Image too small ({w}x{h}), seeking higher-res og:image.")
-                return None
-            im_rgb.save(out_path, "JPEG", quality=92)
-        return out_path
-    except Exception as exc:
-        print(f"⚠️ Image download skipped: {exc}")
-        return None
+            out_path = Path(f"matchwire_src_{idx}.jpg")
+            out_path.write_bytes(data)
+            with Image.open(out_path) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                if w < 380 or h < 220:
+                    out_path.unlink(missing_ok=True)
+                    continue
+                rgb.save(out_path, "JPEG", quality=92)
+            saved.append(out_path)
+            if len(saved) >= 3:
+                break
+        except Exception:
+            continue
+
+    if not saved:
+        saved.append(_build_stadium_fallback(accent))
+        print("🏟️ Using procedural stadium backdrop.")
+    else:
+        print(f"🖼️ Loaded {len(saved)} high-resolution article photo(s).")
+    return saved
 
 
 def _build_stadium_fallback(accent: tuple[int, int, int]) -> Path:
-    """Create a rich procedural stadium floodlight backdrop if article image is unavailable."""
     img = Image.new("RGB", (WIDTH, HEIGHT), (8, 13, 22))
     glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
@@ -393,50 +568,36 @@ def _build_stadium_fallback(accent: tuple[int, int, int]) -> Path:
     pdraw.line((80, 730, WIDTH - 80, 730), fill=line_col, width=3)
     pdraw.ellipse((390, 580, 690, 880), outline=line_col, width=3)
 
-    out_path = Path("matchwire_article_image.jpg")
+    out_path = Path("matchwire_src_0.jpg")
     img.save(out_path, "JPEG", quality=92)
     return out_path
 
 
 def enrich_article(article: dict) -> dict:
-    """Enrich queued/RSS story with high-res image, summary, bullets, and classification."""
     enriched = dict(article)
     title = clean_text(enriched.get("title", ""))
     link = enriched.get("link", "")
 
-    rss_image = enriched.get("image")
-    img_path = None
-
-    if rss_image and "width=140" not in rss_image:
-        img_path = _download_image(rss_image, referer=link)
-
     details = fetch_article_details(link, title)
+    candidate_urls = list(details.get("images") or [])
+    rss_image = enriched.get("image")
+    if rss_image and "width=140" not in rss_image:
+        rss_clean = html.unescape(str(rss_image).strip())
+        if _is_good_image_url(rss_clean) and rss_clean not in candidate_urls:
+            candidate_urls.append(rss_clean)
 
-    if img_path is None and details.get("image"):
-        img_path = _download_image(details["image"], referer=link)
-
-    if img_path is None and rss_image:
-        img_path = _download_image(rss_image, referer=link)
-
+    paragraphs = details.get("paragraphs") or []
     existing_summary = clean_text(enriched.get("summary", ""))
-    if not existing_summary and details.get("summary"):
-        enriched["summary"] = details["summary"]
+    if existing_summary and not paragraphs:
+        paragraphs = [existing_summary]
+    enriched["paragraphs"] = paragraphs
 
-    bullets = details.get("bullets") or []
-    if not bullets and enriched.get("summary"):
-        bullets = _format_bullets([enriched["summary"]])
-    enriched["bullets"] = bullets
-
-    classification = classify_story(title, enriched.get("summary", ""))
+    classification = classify_story(title, " ".join(paragraphs[:2]) or existing_summary)
     enriched["classification"] = classification
 
-    if img_path is None:
-        img_path = _build_stadium_fallback(classification["accent"])
-        print("🏟️ Using procedural stadium backdrop.")
-    else:
-        print("🖼️ High-resolution article image ready.")
-
-    enriched["_image_path"] = str(img_path)
+    story_plan = build_story_beats(enriched)
+    enriched.update(story_plan)
+    enriched["_image_paths"] = [str(p) for p in _download_images(candidate_urls, link, classification["accent"])]
     return enriched
 
 
@@ -566,33 +727,15 @@ async def _synth_clip(text: str, out_path: Path) -> None:
     await comm.save(str(out_path))
 
 
-def generate_voiceover(article: dict) -> dict | None:
-    """Synthesize British sports-anchor narration clips for Scenes 1-3."""
-    badge = article["classification"]["badge"].title()
-    headline = _clean_for_speech(article["title"])
-    source = clean_text(article["source"])
-
-    bullets = article.get("bullets") or []
-    spoken_bullets = [_clean_for_speech(b) for b in bullets[:2] if b]
-    if spoken_bullets:
-        body_script = " ".join(spoken_bullets)
-    else:
-        body_script = f"{source} reports major developments on this {badge.lower()} story. Check the link in the description for full coverage."
-
-    scripts = [
-        f"{badge}. {headline}.",
-        body_script,
-        "Follow Matchwire for more football updates.",
-    ]
-
-    paths = [Path("matchwire_vo_1.mp3"), Path("matchwire_vo_2.mp3"), Path("matchwire_vo_3.mp3")]
-
+def generate_voiceover(beats: list[dict]) -> dict | None:
+    """Synthesize British sports-anchor narration per beat so cuts lock to speech."""
+    paths = [Path(f"matchwire_vo_{i}.mp3") for i in range(len(beats))]
     try:
         import edge_tts  # noqa: F401
 
         async def _run_all():
-            for txt, path in zip(scripts, paths):
-                await _synth_clip(txt, path)
+            for beat, path in zip(beats, paths):
+                await _synth_clip(beat["speech"], path)
 
         asyncio.run(_run_all())
         durations = [_probe_duration(p) for p in paths]
@@ -603,7 +746,7 @@ def generate_voiceover(article: dict) -> dict | None:
 
 
 # ==========================================
-# GRAPHICS & HUD RENDERING
+# GRAPHICS & KINETIC CAPTION RENDERING
 # ==========================================
 
 def _wrap_for_pixel_width(draw: ImageDraw.ImageDraw, text: str, fnt: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
@@ -624,15 +767,52 @@ def _wrap_for_pixel_width(draw: ImageDraw.ImageDraw, text: str, fnt: ImageFont.F
     return lines
 
 
-def _fit_headline(draw: ImageDraw.ImageDraw, text: str, max_width: int, max_lines: int = 4):
-    for size in (56, 50, 45, 41, 37):
-        fnt = load_font("black", size)
+def _fit_text_block(draw: ImageDraw.ImageDraw, text: str, weight: str, sizes: tuple[int, ...], max_width: int, max_lines: int):
+    for size in sizes:
+        fnt = load_font(weight, size)
         lines = _wrap_for_pixel_width(draw, text, fnt, max_width)
         if len(lines) <= max_lines:
-            return fnt, lines, int(size * 1.18)
-    fnt = load_font("black", 37)
+            return fnt, lines, int(size * 1.24)
+    fnt = load_font(weight, sizes[-1])
     lines = _wrap_for_pixel_width(draw, text, fnt, max_width)[:max_lines]
-    return fnt, lines, 44
+    return fnt, lines, int(sizes[-1] * 1.24)
+
+
+def _is_highlight_word(word: str) -> bool:
+    stripped = re.sub(r"('s|’s)$", "", word.lower())
+    clean = re.sub(r"[^a-z0-9£€$%.-]", "", stripped)
+    if not clean:
+        return False
+    if re.search(r"(\d|£|€|\$|%)", clean):
+        return True
+    if clean in HIGHLIGHT_ENTITIES:
+        return True
+    return False
+
+
+def _draw_highlighted_lines(
+    draw: ImageDraw.ImageDraw,
+    x_start: int,
+    y_start: int,
+    lines: list[str],
+    fnt: ImageFont.FreeTypeFont,
+    line_step: int,
+    base_color: tuple[int, int, int, int],
+    highlight_color: tuple[int, int, int],
+) -> int:
+    """Draw multi-line text highlighting numbers, fees, scores, and club/star names."""
+    space_w = draw.textbbox((0, 0), " ", font=fnt)[2]
+    y = y_start
+    for line in lines:
+        x = x_start
+        for word in line.split(" "):
+            col = (*highlight_color, 255) if _is_highlight_word(word) else base_color
+            draw.text((x + 2, y + 2), word, font=fnt, fill=(0, 0, 0, 175))
+            draw.text((x, y), word, font=fnt, fill=col)
+            wb = draw.textbbox((0, 0), word, font=fnt)
+            x += (wb[2] - wb[0]) + space_w
+        y += line_step
+    return y
 
 
 def _draw_pill(
@@ -720,405 +900,364 @@ def _draw_subtle_grid(img: Image.Image, accent: tuple[int, int, int]) -> Image.I
         d.line((x, 0, x, HEIGHT), fill=(255, 255, 255, 8), width=1)
     for y in range(0, HEIGHT, 90):
         d.line((0, y, WIDTH, y), fill=(255, 255, 255, 8), width=1)
-    d.line((0, 320, WIDTH, 160), fill=(*accent, 24), width=3)
-    d.line((0, 1560, WIDTH, 1400), fill=(*accent, 20), width=3)
+    d.line((0, 320, WIDTH, 160), fill=(*accent, 22), width=3)
     return Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
 
 
-def prepare_media_layers(image_path: str, accent: tuple[int, int, int]) -> dict:
-    src = Image.open(image_path).convert("RGB")
+def prepare_beat_visuals(image_paths: list[str], num_beats: int, accent: tuple[int, int, int]) -> list[dict]:
+    """Prepare distinct photo crops & ambient studio backgrounds for every beat."""
+    opened = [Image.open(p).convert("RGB") for p in image_paths]
+    crop_centers = [(0.5, 0.28), (0.5, 0.18), (0.28, 0.35), (0.72, 0.35)]
 
-    # Sharp 16:9-ish framed hero photo (864x504) keeping full width of match action visible
-    hero = ImageOps.fit(src, (864, 504), method=Image.Resampling.LANCZOS, centering=(0.5, 0.30))
-    hero_path = Path("matchwire_hero_1.jpg")
-    hero.save(hero_path, "JPEG", quality=94)
+    visuals = []
+    for i in range(num_beats):
+        src = opened[i % len(opened)]
+        c = crop_centers[i % len(crop_centers)]
 
-    # Ambient blurred Scene 1 backdrop (540x960 for fast smooth zoompan)
-    bg1 = ImageOps.fit(src, (540, 960), method=Image.Resampling.LANCZOS, centering=(0.5, 0.4))
-    bg1 = bg1.filter(ImageFilter.GaussianBlur(22))
-    bg1 = Image.alpha_composite(bg1.convert("RGBA"), Image.new("RGBA", (540, 960), (8, 13, 22, 180))).convert("RGB")
-    bg1_path = Path("matchwire_bg_1.jpg")
-    bg1.save(bg1_path, "JPEG", quality=90)
+        hero = ImageOps.fit(src, (864, 504), method=Image.Resampling.LANCZOS, centering=c)
+        hero_path = Path(f"matchwire_beat_hero_{i}.jpg")
+        hero.save(hero_path, "JPEG", quality=93)
 
-    # Scene 2 blurred dark broadcast studio backdrop
-    bg2 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-    bg2 = bg2.filter(ImageFilter.GaussianBlur(28))
-    bg2 = Image.alpha_composite(bg2.convert("RGBA"), Image.new("RGBA", (WIDTH, HEIGHT), (8, 13, 22, 196))).convert("RGB")
-    bg2 = _draw_subtle_grid(bg2, accent).resize((540, 960), Image.Resampling.LANCZOS)
-    bg2_path = Path("matchwire_bg_2.jpg")
-    bg2.save(bg2_path, "JPEG", quality=90)
+        bg = ImageOps.fit(src, (540, 960), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+        bg = bg.filter(ImageFilter.GaussianBlur(24 if i < num_beats - 1 else 32))
+        alpha = 185 if i == 0 else (196 if i < num_beats - 1 else 210)
+        bg = Image.alpha_composite(bg.convert("RGBA"), Image.new("RGBA", (540, 960), (8, 13, 22, alpha))).convert("RGB")
 
-    # Scene 3 stadium emerald spotlight backdrop
-    bg3 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-    bg3 = bg3.filter(ImageFilter.GaussianBlur(36))
-    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).ellipse((120, 260, 960, 1120), fill=(*accent, 58))
-    glow = glow.filter(ImageFilter.GaussianBlur(110))
-    bg3 = Image.alpha_composite(bg3.convert("RGBA"), Image.new("RGBA", (WIDTH, HEIGHT), (7, 11, 19, 208)))
-    bg3 = Image.alpha_composite(bg3, glow).convert("RGB").resize((540, 960), Image.Resampling.LANCZOS)
-    bg3_path = Path("matchwire_bg_3.jpg")
-    bg3.save(bg3_path, "JPEG", quality=90)
+        if i == num_beats - 1:
+            glow = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
+            ImageDraw.Draw(glow).ellipse((60, 120, 480, 560), fill=(*accent, 58))
+            glow = glow.filter(ImageFilter.GaussianBlur(55))
+            bg = Image.alpha_composite(bg.convert("RGBA"), glow).convert("RGB")
 
-    return {"hero1": hero_path, "bg1": bg1_path, "bg2": bg2_path, "bg3": bg3_path}
+        bg_path = Path(f"matchwire_beat_bg_{i}.jpg")
+        bg.save(bg_path, "JPEG", quality=90)
+
+        visuals.append({"hero": hero_path, "bg": bg_path})
+    return visuals
 
 
-def _draw_emblem(size: int, accent: tuple[int, int, int]) -> Image.Image:
-    scale = 4
-    s = size * scale
-    emblem = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(emblem)
-    cx, cy = s // 2, s // 2
-    r_outer = int(s * 0.44)
-    d.ellipse((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), fill=(12, 20, 32, 240), outline=(*accent, 255), width=14)
-    pts = [
-        (cx - int(s * 0.22), cy + int(s * 0.12)),
-        (cx - int(s * 0.12), cy - int(s * 0.14)),
-        (cx, cy + int(s * 0.05)),
-        (cx + int(s * 0.12), cy - int(s * 0.14)),
-        (cx + int(s * 0.22), cy + int(s * 0.12)),
-    ]
-    d.line(pts, fill=(*accent, 255), width=22, joint="curve")
-    return emblem.resize((size, size), Image.Resampling.LANCZOS)
-
-
-def create_hud_overlays(article: dict) -> dict:
-    cls = article["classification"]
-    accent = cls["accent"]
-    badge = cls["badge"]
-    title = clean_text(article["title"])
-    source = clean_text(article["source"]).upper()
-    bullets = article.get("bullets") or []
-
-    # ------------------------------------------
-    # SCENE 1 TOP FRAME (Header + Rounded Bezel Window around 864x504 hero at x=68, y=246)
-    # ------------------------------------------
-    hud1_frame = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    df = ImageDraw.Draw(hud1_frame)
+def _build_photo_bezel_frame(accent: tuple[int, int, int], badge_text: str, right_tag: str, source: str) -> Image.Image:
+    frame = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    df = ImageDraw.Draw(frame)
     df.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
-    _draw_header(df, badge, accent, right_tag="BREAKING")
+    _draw_header(df, badge_text, accent, right_tag=right_tag)
 
-    # Mask square corners of hero photo (68, 246, 932, 750) using rounded bezel frame
-    hx0, hy0, hx1, hy1 = 68, 246, 932, 750
+    hx0, hy0, hx1, hy1 = 68, 244, 932, 748
     corner_mask = Image.new("L", (WIDTH, HEIGHT), 0)
     ImageDraw.Draw(corner_mask).rectangle((hx0, hy0, hx1, hy1), fill=255)
     ImageDraw.Draw(corner_mask).rounded_rectangle((hx0, hy0, hx1, hy1), radius=26, fill=0)
-    bezel_patch = Image.new("RGBA", (WIDTH, HEIGHT), (10, 16, 26, 255))
-    bezel_patch.putalpha(corner_mask)
-    hud1_frame = Image.alpha_composite(hud1_frame, bezel_patch)
+    bezel = Image.new("RGBA", (WIDTH, HEIGHT), (10, 16, 26, 255))
+    bezel.putalpha(corner_mask)
+    frame = Image.alpha_composite(frame, bezel)
 
-    df = ImageDraw.Draw(hud1_frame)
-    df.rounded_rectangle((hx0, hy0, hx1, hy1), radius=26, outline=(*accent, 210), width=4)
-
-    # Small source watermark inside bottom-left of photo frame
+    df = ImageDraw.Draw(frame)
+    df.rounded_rectangle((hx0, hy0, hx1, hy1), radius=26, outline=(*accent, 215), width=4)
     _draw_pill(
         df,
         (hx0 + 18, hy1 - 56),
         source,
         load_font("bold", 19),
-        bg_color=(8, 13, 22, 210),
+        bg_color=(8, 13, 22, 215),
         text_color=(240, 245, 250, 255),
         pad_x=16,
         pad_y=7,
     )
+    return frame
 
-    hud1_frame_path = Path("matchwire_hud_1_frame.png")
-    hud1_frame.save(hud1_frame_path)
 
-    # ------------------------------------------
-    # SCENE 1 ANIMATED LOWER-THIRD HEADLINE CARD
-    # ------------------------------------------
-    hud1_card = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    dc = ImageDraw.Draw(hud1_card)
+def create_beat_huds(article: dict) -> list[dict]:
+    cls = article["classification"]
+    accent = cls["accent"]
+    badge = cls["badge"]
+    title = clean_text(article["title"])
+    source = clean_text(article["source"]).upper()
+    beats = article["beats"]
 
-    headline_font, headline_lines, line_step = _fit_headline(dc, title, max_width=780, max_lines=4)
-    card_top = 790
-    text_block_h = len(headline_lines) * line_step
-    card_bottom = min(1495, max(1180, card_top + 78 + text_block_h + 106))
+    huds = []
+    for idx, beat in enumerate(beats):
+        kind = beat["kind"]
 
-    dc.rounded_rectangle((68, card_top, 932, card_bottom), radius=28, fill=(10, 17, 28, 232), outline=(*accent, 150), width=3)
-    # Top accent bar
-    dc.rounded_rectangle((100, card_top + 32, 215, card_top + 40), radius=4, fill=(*accent, 255))
+        if kind == "hook":
+            frame_img = _build_photo_bezel_frame(accent, badge, "BREAKING", source)
+            frame_path = Path(f"matchwire_hud_{idx}_frame.png")
+            frame_img.save(frame_path)
 
-    y_cur = card_top + 64
-    dc.rounded_rectangle((100, y_cur + 6, 108, y_cur + text_block_h - 8), radius=4, fill=(*accent, 255))
-    for line in headline_lines:
-        dc.text((130, y_cur + 3), line, font=headline_font, fill=(0, 0, 0, 190))
-        dc.text((128, y_cur), line, font=headline_font, fill=(248, 250, 252, 255))
-        y_cur += line_step
+            card = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+            dc = ImageDraw.Draw(card)
+            h_font, h_lines, h_step = _fit_text_block(dc, title, "black", (54, 48, 43, 38), 780, 4)
+            card_top = 788
+            text_h = len(h_lines) * h_step
+            card_bottom = min(1495, max(1170, card_top + 78 + text_h + 106))
 
-    # Studio lower-third ticker bar inside bottom of card
-    ticker_y0 = card_bottom - 68
-    dc.rounded_rectangle((96, ticker_y0, 904, card_bottom - 22), radius=14, fill=(*accent, 34), outline=(*accent, 110), width=2)
-    ticker_font = load_font("bold", 21)
-    dc.text((118, ticker_y0 + 11), f"MATCHWIRE LIVE   •   {badge}   •   VIA {source}", font=ticker_font, fill=(*accent, 255))
+            dc.rounded_rectangle((68, card_top, 932, card_bottom), radius=28, fill=(10, 17, 28, 232), outline=(*accent, 155), width=3)
+            dc.rounded_rectangle((100, card_top + 32, 215, card_top + 40), radius=4, fill=(*accent, 255))
+            y_cur = card_top + 64
+            dc.rounded_rectangle((100, y_cur + 6, 108, y_cur + text_h - 8), radius=4, fill=(*accent, 255))
+            for line in h_lines:
+                dc.text((130, y_cur + 3), line, font=h_font, fill=(0, 0, 0, 190))
+                dc.text((128, y_cur), line, font=h_font, fill=(248, 250, 252, 255))
+                y_cur += h_step
 
-    hud1_card_path = Path("matchwire_hud_1_card.png")
-    hud1_card.save(hud1_card_path)
+            ticker_y0 = card_bottom - 68
+            dc.rounded_rectangle((96, ticker_y0, 904, card_bottom - 22), radius=14, fill=(*accent, 34), outline=(*accent, 115), width=2)
+            dc.text((118, ticker_y0 + 11), f"MATCHWIRE LIVE   •   {badge}   •   VIA {source}", font=load_font("bold", 21), fill=(*accent, 255))
 
-    # ------------------------------------------
-    # SCENE 2 BASE + STAGGERED BULLET OVERLAYS
-    # ------------------------------------------
-    hud2_base = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    d2 = ImageDraw.Draw(hud2_base)
-    d2.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
-    _draw_header(d2, "WHAT HAPPENED", accent, right_tag=source)
+            card_path = Path(f"matchwire_hud_{idx}_card.png")
+            card.save(card_path)
+            huds.append({"kind": "hook", "frame": frame_path, "card": card_path})
 
-    if not bullets:
-        bullets = [
-            f"{source} reports major developments in this {badge.lower()} story.",
-            "Tap the link in the description for the complete official article and full match coverage.",
-        ]
-    bullets = bullets[:3]
+        elif kind == "story":
+            step = beat["step"]
+            total_steps = beat["total_steps"]
+            frame_img = _build_photo_bezel_frame(accent, beat["label"], f"PART {step}/{total_steps}", source)
+            frame_path = Path(f"matchwire_hud_{idx}_frame.png")
+            frame_img.save(frame_path)
 
-    recap_font = load_font("bold", 34)
-    recap_lines = _wrap_for_pixel_width(d2, title, recap_font, 780)[:3]
-    header_h = 46 + len(recap_lines) * 44 + 16 + 44
-    max_card_bottom = 1495
-    avail_h = max_card_bottom - (256 + header_h + 95)
+            card = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+            dc = ImageDraw.Draw(card)
+            s_font, s_lines, s_step = _fit_text_block(dc, beat["text"], "bold", (42, 38, 34, 30), 776, 6)
+            recap_font = load_font("semibold", 24)
+            recap_short = title if len(title) <= 58 else title[:55].rsplit(" ", 1)[0] + "..."
 
-    bullet_font_size = 34 if len(bullets) == 1 else (31 if len(bullets) == 2 else 28)
-    while bullet_font_size >= 23:
-        b_font = load_font("medium", bullet_font_size)
-        b_line_h = int(bullet_font_size * 1.36)
-        rendered_bullets = [_wrap_for_pixel_width(d2, b, b_font, 695)[:5] for b in bullets]
-        total_est = sum(max(len(lines) * b_line_h, 54) + 34 for lines in rendered_bullets)
-        if total_est <= avail_h:
-            break
-        bullet_font_size -= 2
+            card_top = 788
+            text_h = len(s_lines) * s_step
+            card_bottom = min(1495, max(1170, card_top + 118 + text_h + 106))
 
-    content_h = sum(max(len(lines) * b_line_h, 54) + 34 for lines in rendered_bullets)
-    card_h = min(max_card_bottom - 256, max(480, header_h + content_h + 96))
-    card_top = 256 + max(0, (1220 - card_h) // 4)
-    card_bottom = min(max_card_bottom, card_top + card_h)
+            dc.rounded_rectangle((68, card_top, 932, card_bottom), radius=28, fill=(10, 17, 28, 232), outline=(*accent, 155), width=3)
 
-    d2.rounded_rectangle((68, card_top, 932, card_bottom), radius=30, fill=(11, 18, 30, 228), outline=(*accent, 145), width=3)
+            # Story step badge + compact headline context bar
+            nx = _draw_pill(
+                dc,
+                (100, card_top + 30),
+                f"0{step} / 0{total_steps}",
+                load_font("black", 21),
+                bg_color=(*accent, 42),
+                text_color=(*accent, 255),
+                outline=(*accent, 200),
+                pad_x=18,
+                pad_y=8,
+            )
+            dc.text((nx + 18, card_top + 38), recap_short, font=recap_font, fill=(185, 198, 212, 255))
+            dc.rectangle((100, card_top + 90, 900, card_top + 92), fill=(255, 255, 255, 32))
 
-    cy = card_top + 46
-    for line in recap_lines:
-        d2.text((108, cy), line, font=recap_font, fill=(248, 250, 252, 255))
-        cy += 44
+            _draw_highlighted_lines(
+                dc,
+                104,
+                card_top + 118,
+                s_lines,
+                s_font,
+                s_step,
+                (244, 248, 252, 255),
+                accent,
+            )
 
-    cy += 16
-    d2.rounded_rectangle((108, cy, 248, cy + 6), radius=3, fill=(*accent, 255))
-    d2.rectangle((258, cy + 2, 892, cy + 4), fill=(255, 255, 255, 35))
-    cy += 38
+            # Bottom step progress indicator dots + Matchwire tag
+            footer_y = card_bottom - 58
+            dc.text((100, footer_y), f"MATCHWIRE STORY   •   {source}", font=load_font("bold", 20), fill=(175, 190, 205, 255))
+            dot_x = 890 - (total_steps * 26)
+            for d_idx in range(1, total_steps + 1):
+                fill_c = (*accent, 255) if d_idx == step else (255, 255, 255, 55)
+                w_dot = 26 if d_idx == step else 12
+                dc.rounded_rectangle((dot_x, footer_y + 6, dot_x + w_dot, footer_y + 18), radius=6, fill=fill_c)
+                dot_x += w_dot + 10
 
-    # Broadcast footer inside Scene 2 card
-    d2.rounded_rectangle((104, card_bottom - 66, 896, card_bottom - 24), radius=12, fill=(255, 255, 255, 14))
-    d2.text((124, card_bottom - 56), f"MATCHWIRE REPORT   •   SOURCE: {source}", font=load_font("bold", 20), fill=(*accent, 255))
+            card_path = Path(f"matchwire_hud_{idx}_card.png")
+            card.save(card_path)
+            huds.append({"kind": "story", "frame": frame_path, "card": card_path})
 
-    hud2_base_path = Path("matchwire_hud_2_base.png")
-    hud2_base.save(hud2_base_path)
+        else:
+            hud3 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+            d3 = ImageDraw.Draw(hud3)
+            d3.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
 
-    bullet_paths: list[Path] = []
-    num_font = load_font("black", 22)
-    for idx, wrapped in enumerate(rendered_bullets, start=1):
-        b_img = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-        bd = ImageDraw.Draw(b_img)
+            center_x = 520
+            if LOGO_PATH.exists():
+                logo_size = 480
+                logo_img = Image.open(LOGO_PATH).convert("RGBA").resize(
+                    (logo_size, logo_size), Image.Resampling.LANCZOS
+                )
+                badge_glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+                ImageDraw.Draw(badge_glow).ellipse(
+                    (center_x - 255, 210, center_x + 255, 720),
+                    fill=(*accent, 80),
+                )
+                badge_glow = badge_glow.filter(ImageFilter.GaussianBlur(55))
+                hud3 = Image.alpha_composite(hud3, badge_glow)
+                hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 225))
+                d3 = ImageDraw.Draw(hud3)
+                outro_top = 770
+            else:
+                outro_top = 740
 
-        badge_box = (108, cy + 4, 160, cy + 48)
-        bd.rounded_rectangle(badge_box, radius=12, fill=(*accent, 42), outline=(*accent, 215), width=2)
-        num_str = f"0{idx}"
-        nb = bd.textbbox((0, 0), num_str, font=num_font)
-        bd.text(
-            (108 + (52 - (nb[2] - nb[0])) // 2, cy + 4 + (44 - (nb[3] - nb[1])) // 2 - nb[1]),
-            num_str,
-            font=num_font,
-            fill=(*accent, 255),
-        )
+            d3.rounded_rectangle((88, outro_top, 952, outro_top + 520), radius=30, fill=(10, 17, 28, 232), outline=(*accent, 160), width=3)
 
-        text_y = cy
-        for line in wrapped:
-            bd.text((182, text_y), line, font=b_font, fill=(234, 240, 246, 255))
-            text_y += b_line_h
+            # Debate prompt pill + question (centered cleanly)
+            q_font, q_lines, q_step = _fit_text_block(d3, beat["text"], "black", (38, 34, 30), 760, 2)
+            pill_fnt = load_font("black", 22)
+            pb = d3.textbbox((0, 0), "JOIN THE DEBATE", font=pill_fnt)
+            pill_w = (pb[2] - pb[0]) + 48
+            _draw_pill(
+                d3,
+                (center_x - pill_w // 2, outro_top + 42),
+                "JOIN THE DEBATE",
+                pill_fnt,
+                bg_color=(*accent, 245),
+                text_color=(8, 13, 20, 255),
+                pad_x=24,
+                pad_y=10,
+            )
 
-        bp = Path(f"matchwire_hud_2_b{idx}.png")
-        b_img.save(bp)
-        bullet_paths.append(bp)
+            qy = outro_top + 118
+            for ql in q_lines:
+                qb = d3.textbbox((0, 0), ql, font=q_font)
+                d3.text((center_x - (qb[2] - qb[0]) // 2, qy), ql, font=q_font, fill=(248, 250, 252, 255))
+                qy += q_step
 
-        cy = max(text_y + 30, cy + 78)
-        if cy > card_bottom - 95:
-            break
+            d3.rectangle((148, outro_top + 245, 892, outro_top + 247), fill=(255, 255, 255, 35))
 
-    # ------------------------------------------
-    # SCENE 3 — MATCHWIRE OFFICIAL LOGO OUTRO
-    # ------------------------------------------
-    hud3 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    d3 = ImageDraw.Draw(hud3)
-    d3.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
+            for txt, y_off, fnt, col in (
+                ("Follow @matchwirenews", 282, load_font("bold", 38), (248, 250, 252, 255)),
+                (f"Full story link in description  •  {source}", 354, load_font("medium", 26), (195, 208, 222, 255)),
+                ("Subscribe for daily football updates", 424, load_font("bold", 28), (*accent, 255)),
+            ):
+                bb = d3.textbbox((0, 0), txt, font=fnt)
+                d3.text((center_x - (bb[2] - bb[0]) // 2, outro_top + y_off), txt, font=fnt, fill=col)
 
-    center_x = 520
-    if LOGO_PATH.exists():
-        logo_size = 520
-        logo_img = Image.open(LOGO_PATH).convert("RGBA").resize(
-            (logo_size, logo_size), Image.Resampling.LANCZOS
-        )
-        badge_glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-        ImageDraw.Draw(badge_glow).ellipse(
-            (center_x - 275, 255, center_x + 275, 805),
-            fill=(*accent, 80),
-        )
-        badge_glow = badge_glow.filter(ImageFilter.GaussianBlur(55))
-        hud3 = Image.alpha_composite(hud3, badge_glow)
-        hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 270))
-        d3 = ImageDraw.Draw(hud3)
-        outro_card_top = 860
-    else:
-        emblem = _draw_emblem(190, accent)
-        hud3.alpha_composite(emblem, (center_x - 95, 390))
-        brand_big = load_font("black", 76)
-        bw = d3.textbbox((0, 0), "MATCHWIRE", font=brand_big)
-        d3.text((center_x - (bw[2] - bw[0]) // 2, 625), "MATCHWIRE", font=brand_big, fill=(248, 250, 252, 255))
-        outro_card_top = 840
+            outro_path = Path(f"matchwire_hud_{idx}_outro.png")
+            hud3.save(outro_path)
+            huds.append({"kind": "outro", "outro": outro_path})
 
-    d3.rounded_rectangle((100, outro_card_top, 940, outro_card_top + 440), radius=30, fill=(12, 20, 32, 228), outline=(*accent, 155), width=3)
-
-    cta_h = load_font("bold", 40)
-    cta_b = load_font("medium", 30)
-    for txt, y_off, fnt, col in (
-        ("Follow @matchwirenews", 58, cta_h, (248, 250, 252, 255)),
-        (f"Source: {source}", 150, cta_b, (205, 216, 226, 255)),
-        ("Full article link in description", 218, cta_b, (205, 216, 226, 255)),
-        ("Subscribe for daily football updates", 318, load_font("bold", 30), (*accent, 255)),
-    ):
-        bb = d3.textbbox((0, 0), txt, font=fnt)
-        d3.text((center_x - (bb[2] - bb[0]) // 2, outro_card_top + y_off), txt, font=fnt, fill=col)
-
-    hud3_path = Path("matchwire_hud_3.png")
-    hud3.save(hud3_path)
-
-    return {
-        "hud1_frame": hud1_frame_path,
-        "hud1_card": hud1_card_path,
-        "hud2_base": hud2_base_path,
-        "hud2_bullets": bullet_paths,
-        "hud3": hud3_path,
-    }
+    return huds
 
 
 # ==========================================
 # VIDEO RENDERING WITH FFMPEG
 # ==========================================
 
-def create_video(media: dict, huds: dict, accent: tuple[int, int, int], voiceover: dict | None) -> float:
+def create_video(visuals: list[dict], huds: list[dict], accent: tuple[int, int, int], voiceover: dict | None) -> float:
+    n = len(huds)
     if voiceover:
-        d1 = round(max(6.0, voiceover["durations"][0] + 0.9), 2)
-        d2 = round(max(6.5, voiceover["durations"][1] + 1.0), 2)
-        d3 = round(max(4.5, voiceover["durations"][2] + 1.1), 2)
+        durations = [round(max(3.8, d + 0.65), 2) for d in voiceover["durations"]]
+        durations[0] = round(max(4.8, durations[0]), 2)
+        durations[-1] = round(max(4.5, durations[-1] + 0.35), 2)
     else:
-        d1, d2, d3 = DEFAULT_D1, DEFAULT_D2, DEFAULT_D3
+        durations = [6.0] + [6.5] * max(0, n - 2) + [4.8]
 
-    total_dur = round(d1 + d2 + d3 - (2 * XFADE_DUR), 2)
-    f1 = int(round(d1 * FPS))
-    f2 = int(round(d2 * FPS))
-    f3 = int(round(d3 * FPS))
+    total_dur = round(sum(durations) - (n - 1) * XFADE_DUR, 2)
     accent_hex = "0x{:02x}{:02x}{:02x}".format(*accent)
 
-    inputs = [
-        "-i", str(media["bg1"]),
-        "-i", str(media["hero1"]),
-        "-loop", "1", "-framerate", str(FPS), "-t", str(d1), "-i", str(huds["hud1_frame"]),
-        "-loop", "1", "-framerate", str(FPS), "-t", str(d1), "-i", str(huds["hud1_card"]),
-        "-i", str(media["bg2"]),
-        "-loop", "1", "-framerate", str(FPS), "-t", str(d2), "-i", str(huds["hud2_base"]),
-    ]
+    inputs: list[str] = []
+    filters: list[str] = []
+    scene_labels: list[str] = []
+    idx_cursor = 0
 
-    bullet_inputs: list[int] = []
-    next_idx = 6
-    for bp in huds["hud2_bullets"]:
-        inputs += ["-loop", "1", "-framerate", str(FPS), "-t", str(d2), "-i", str(bp)]
-        bullet_inputs.append(next_idx)
-        next_idx += 1
+    motion_presets = (
+        ("min(zoom+0.0005,1.10)", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"),
+        ("1.08", "(iw-iw/zoom)*on/{f}", "(ih-ih/zoom)*0.4"),
+        ("1.08", "(iw-iw/zoom)*(1-on/{f})", "(ih-ih/zoom)*0.4"),
+        ("max(1.10-0.0005*on,1.0)", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"),
+    )
 
-    bg3_idx = next_idx
-    hud3_idx = next_idx + 1
-    inputs += [
-        "-i", str(media["bg3"]),
-        "-loop", "1", "-framerate", str(FPS), "-t", str(d3), "-i", str(huds["hud3"]),
-    ]
-    next_idx += 2
+    for i, (vis, hud, dur) in enumerate(zip(visuals, huds, durations)):
+        frames = int(round(dur * FPS))
+
+        if hud["kind"] in ("hook", "story"):
+            bg_i = idx_cursor
+            hero_i = idx_cursor + 1
+            frm_i = idx_cursor + 2
+            crd_i = idx_cursor + 3
+            idx_cursor += 4
+
+            inputs += [
+                "-i", str(vis["bg"]),
+                "-i", str(vis["hero"]),
+                "-loop", "1", "-framerate", str(FPS), "-t", str(dur), "-i", str(hud["frame"]),
+                "-loop", "1", "-framerate", str(FPS), "-t", str(dur), "-i", str(hud["card"]),
+            ]
+
+            z_expr, x_expr, y_expr = motion_presets[i % len(motion_presets)]
+            x_expr = x_expr.format(f=max(1, frames))
+
+            filters += [
+                f"[{bg_i}:v]scale=810:1440,zoompan=z='min(zoom+0.0003,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg_{i}]",
+                f"[{hero_i}:v]scale=1296:756,zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s=864x504:fps={FPS},setsar=1[hero_{i}]",
+                f"[bg_{i}][hero_{i}]overlay=x=68:y=244:shortest=1[ph_{i}]",
+                f"[ph_{i}][{frm_i}:v]overlay=0:0:shortest=1[fr_{i}]",
+                f"[fr_{i}][{crd_i}:v]overlay=x=0:y='if(lt(t,0.38),130*pow(1-t/0.38,3),0)':shortest=1,format=yuv420p[sc_{i}]",
+            ]
+            scene_labels.append(f"sc_{i}")
+
+        else:
+            bg_i = idx_cursor
+            out_i = idx_cursor + 1
+            idx_cursor += 2
+
+            inputs += [
+                "-i", str(vis["bg"]),
+                "-loop", "1", "-framerate", str(FPS), "-t", str(dur), "-i", str(hud["outro"]),
+            ]
+            filters += [
+                f"[{bg_i}:v]scale=810:1440,zoompan=z='max(1.10-0.0006*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg_{i}]",
+                f"[{out_i}:v]format=rgba,fade=t=in:st=0.05:d=0.35:alpha=1[out_f_{i}]",
+                f"[bg_{i}][out_f_{i}]overlay=0:0:shortest=1,format=yuv420p[sc_{i}]",
+            ]
+            scene_labels.append(f"sc_{i}")
 
     bgm_idx = None
     if BGM_PATH.exists():
-        bgm_idx = next_idx
+        bgm_idx = idx_cursor
         inputs += ["-stream_loop", "-1", "-i", str(BGM_PATH)]
-        next_idx += 1
+        idx_cursor += 1
 
     vo_indices: list[int] = []
     if voiceover:
         for vp in voiceover["paths"]:
             inputs += ["-i", str(vp)]
-            vo_indices.append(next_idx)
-            next_idx += 1
+            vo_indices.append(idx_cursor)
+            idx_cursor += 1
 
-    offset_1 = round(d1 - XFADE_DUR, 2)
-    offset_2 = round(offset_1 + d2 - XFADE_DUR, 2)
+    # Chain xfade transitions cleanly across all beats
+    transitions = ("smoothleft", "fade", "wipeleft", "smoothleft")
+    cur_v = scene_labels[0]
+    beat_starts = [0.0]
+    running_offset = durations[0] - XFADE_DUR
+    for i in range(1, n):
+        beat_starts.append(round(running_offset, 2))
+        next_v = f"xf_{i}"
+        tr = transitions[(i - 1) % len(transitions)]
+        filters.append(f"[{cur_v}][{scene_labels[i]}]xfade=transition={tr}:duration={XFADE_DUR}:offset={round(running_offset, 2)}[{next_v}]")
+        cur_v = next_v
+        running_offset += durations[i] - XFADE_DUR
 
-    filters = [
-        # Scene 1: Ambient zoom bg + Ken Burns sharp hero window + bezel frame + animated lower-third slide-up
-        f"[0:v]scale=810:1440,zoompan=z='min(zoom+0.0004,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f1}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg0]",
-        f"[1:v]scale=1296:756,zoompan=z='min(zoom+0.0005,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f1}:s=864x504:fps={FPS},setsar=1[hero0]",
-        "[bg0][hero0]overlay=x=68:y=246:shortest=1[s0_photo]",
-        "[s0_photo][2:v]overlay=0:0:shortest=1[s0_framed]",
-        "[s0_framed][3:v]overlay=x=0:y='if(lt(t,0.45),150*pow(1-t/0.45,3),0)':shortest=1,format=yuv420p[s0]",
-
-        # Scene 2: Studio grid backdrop + base glass card + staggered bullet fade-ins
-        f"[4:v]scale=810:1440,zoompan=z='1.03+0.04*(on/{f2})':x='(iw-iw/zoom)*0.5':y='(ih-ih/zoom)*0.5':d={f2}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg1]",
-        "[bg1][5:v]overlay=0:0:shortest=1[s1_cur0]",
-    ]
-
-    cur_label = "s1_cur0"
-    n_bullets = max(1, len(bullet_inputs))
-    for i, b_idx in enumerate(bullet_inputs):
-        delay = round(0.15 + i * ((d2 - 1.4) / n_bullets), 2)
-        next_label = f"s1_cur{i + 1}"
-        filters.append(f"[{b_idx}:v]format=rgba,fade=t=in:st={delay}:d=0.35:alpha=1[b_anim_{i}]")
-        filters.append(f"[{cur_label}][b_anim_{i}]overlay=0:0:shortest=1[{next_label}]")
-        cur_label = next_label
-    filters.append(f"[{cur_label}]format=yuv420p[s1]")
-
-    # Scene 3: Zoom-out emerald spotlight + official Matchwire logo outro fade-in
     filters += [
-        f"[{bg3_idx}:v]scale=810:1440,zoompan=z='max(1.10-0.0007*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f3}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg2]",
-        f"[{hud3_idx}:v]format=rgba,fade=t=in:st=0.05:d=0.40:alpha=1[hud3_fade]",
-        "[bg2][hud3_fade]overlay=0:0:shortest=1,format=yuv420p[s2]",
-
-        # Cross-slide transitions + live top progress bar
-        f"[s0][s1]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_1}[x01]",
-        f"[x01][s2]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_2}[merged]",
         f"color=c={accent_hex}:s={WIDTH}x8:d={total_dur}:r={FPS}[pbar]",
-        f"[merged][pbar]overlay=x='-{WIDTH}+{WIDTH}*(t/{total_dur})':y=0:shortest=1,format=yuv420p[outv]",
+        f"[{cur_v}][pbar]overlay=x='-{WIDTH}+{WIDTH}*(t/{total_dur})':y=0:shortest=1,format=yuv420p[outv]",
     ]
 
-    # Audio mixing (Voiceover + Sidechain-Ducked BGM)
+    # Audio mixing (per-beat delayed Voiceover + Sidechain-Ducked BGM)
     map_args = ["-map", "[outv]"]
-    if voiceover and bgm_idx is not None:
-        d1_ms = 300
-        d2_ms = int((offset_1 + 0.40) * 1000)
-        d3_ms = int((offset_2 + 0.35) * 1000)
-        filters += [
-            f"[{vo_indices[0]}:a]adelay={d1_ms}|{d1_ms},aresample=44100[v1]",
-            f"[{vo_indices[1]}:a]adelay={d2_ms}|{d2_ms},aresample=44100[v2]",
-            f"[{vo_indices[2]}:a]adelay={d3_ms}|{d3_ms},aresample=44100[v3]",
-            f"[v1][v2][v3]amix=inputs=3:normalize=0,volume=1.55,apad=whole_dur={total_dur}[voice_raw]",
-            "[voice_raw]asplit=2[voice_sc][voice_mix]",
-            f"[{bgm_idx}:a]aresample=44100,volume=0.25,atrim=duration={total_dur},"
-            f"afade=t=in:st=0:d=0.6,afade=t=out:st={max(0.5, total_dur - 1.5)}:d=1.5[bgm_trim]",
-            "[bgm_trim][voice_sc]sidechaincompress=threshold=0.015:ratio=5:attack=35:release=350:makeup=1[bgm_duck]",
-            "[bgm_duck][voice_mix]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[outa]",
-        ]
+    if voiceover:
+        vo_labels = []
+        for i, v_idx in enumerate(vo_indices):
+            delay_ms = int(round((beat_starts[i] + (0.25 if i == 0 else 0.35)) * 1000))
+            filters.append(f"[{v_idx}:a]adelay={delay_ms}|{delay_ms},aresample=44100[vo_a_{i}]")
+            vo_labels.append(f"[vo_a_{i}]")
+
+        vo_mix_inputs = "".join(vo_labels)
+        filters.append(f"{vo_mix_inputs}amix=inputs={len(vo_labels)}:normalize=0,volume=1.6,apad=whole_dur={total_dur}[voice_raw]")
+
+        if bgm_idx is not None:
+            filters += [
+                "[voice_raw]asplit=2[voice_sc][voice_mix]",
+                f"[{bgm_idx}:a]aresample=44100,volume=0.25,atrim=duration={total_dur},"
+                f"afade=t=in:st=0:d=0.6,afade=t=out:st={max(0.5, total_dur - 1.5)}:d=1.5[bgm_trim]",
+                "[bgm_trim][voice_sc]sidechaincompress=threshold=0.015:ratio=5:attack=35:release=350:makeup=1[bgm_duck]",
+                "[bgm_duck][voice_mix]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[outa]",
+            ]
+        else:
+            filters.append("[voice_raw]alimiter=limit=0.95[outa]")
         map_args += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
-    elif voiceover:
-        d1_ms = 300
-        d2_ms = int((offset_1 + 0.40) * 1000)
-        d3_ms = int((offset_2 + 0.35) * 1000)
-        filters += [
-            f"[{vo_indices[0]}:a]adelay={d1_ms}|{d1_ms},aresample=44100[v1]",
-            f"[{vo_indices[1]}:a]adelay={d2_ms}|{d2_ms},aresample=44100[v2]",
-            f"[{vo_indices[2]}:a]adelay={d3_ms}|{d3_ms},aresample=44100[v3]",
-            f"[v1][v2][v3]amix=inputs=3:normalize=0,volume=1.45,apad=whole_dur={total_dur},alimiter=limit=0.95[outa]",
-        ]
-        map_args += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
+
     elif bgm_idx is not None:
         filters.append(
             f"[{bgm_idx}:a]volume=0.22,atrim=duration={total_dur},"
@@ -1151,7 +1290,7 @@ def create_video(media: dict, huds: dict, accent: tuple[int, int, int], voiceove
 
 def main():
     print("=================================")
-    print("MATCHWIRE STUDIO BROADCAST v3")
+    print("MATCHWIRE STUDIO BROADCAST v4")
     print("=================================")
 
     if "--story-file" in sys.argv:
@@ -1182,6 +1321,7 @@ def main():
 
     enriched = enrich_article(article)
     cls = enriched["classification"]
+    beats = enriched["beats"]
 
     Path("matchwire_latest.json").write_text(
         json.dumps(
@@ -1200,16 +1340,16 @@ def main():
     )
 
     print(f"📰 Story: {enriched['title']}")
-    print(f"🏷️ Category: {cls['badge']} | Source: {enriched['source']}")
+    print(f"🏷️ Category: {cls['badge']} | Source: {enriched['source']} | Beats: {len(beats)}")
 
-    media = prepare_media_layers(enriched["_image_path"], cls["accent"])
-    huds = create_hud_overlays(enriched)
-    voiceover = generate_voiceover(enriched)
+    visuals = prepare_beat_visuals(enriched["_image_paths"], len(beats), cls["accent"])
+    huds = create_beat_huds(enriched)
+    voiceover = generate_voiceover(beats)
     if voiceover:
-        print(f"🎙️ Sports anchor voiceover ready ({sum(voiceover['durations']):.1f}s speech)")
+        print(f"🎙️ Sports anchor voiceover ready ({sum(voiceover['durations']):.1f}s across {len(beats)} beats)")
 
-    print(f"🎬 Rendering Studio Broadcast Short (1080x1920 @ {FPS}fps)...")
-    total_dur = create_video(media, huds, cls["accent"], voiceover)
+    print(f"🎬 Rendering Storyteller Broadcast Short (1080x1920 @ {FPS}fps)...")
+    total_dur = create_video(visuals, huds, cls["accent"], voiceover)
     print(f"✅ Matchwire Short ready: {OUTPUT} ({total_dur:.1f}s)")
 
 

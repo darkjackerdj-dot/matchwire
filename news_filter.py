@@ -68,6 +68,8 @@ LOW_VALUE_PHRASES = (
     "podcast",
     "live blog",
     "live updates",
+    "matchday live",
+    "buildup",
     "as it happened",
     "minute-by-minute",
     "how to watch",
@@ -332,7 +334,8 @@ def is_non_english(title: str) -> bool:
 
 def clean_text(text: str) -> str:
     text = html.unescape(text or "")
-    text = text.replace("\u00ad", "").replace("\u200b", "").replace("\ufeff", "")
+    text = text.replace("\u00ad", "").replace("\u200b", "").replace("\u2060", "").replace("\ufeff", "").replace("\ufe0f", "")
+    text = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf]", "", text)
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text)
     return text.strip()
@@ -394,6 +397,10 @@ def evaluate_main_football_news(
     if is_non_english(title):
         return False, 0, "Non-English article filtered"
 
+    link_lower = str(story.get("link") or "").lower()
+    if "/live/" in link_lower or title.lower().endswith("– live") or title.lower().endswith("- live"):
+        return False, 0, "Live blog URL/headline filtered"
+
     age = story_age_hours(story)
     if age is not None and age > max_age_hours:
         return False, 0, f"Stale story ({age:.1f}h old > {max_age_hours}h)"
@@ -443,42 +450,36 @@ def evaluate_main_football_news(
     return True, score, "Main football news"
 
 
+def _detect_badge_and_palette(text: str) -> tuple[str, tuple[int, int, int], tuple[int, int, int]] | None:
+    if any(_contains_phrase(text, w) for w in ("sacked", "dismissed", "resigns", "resigned", "appointed", "new coach", "manager", "head coach")):
+        return "MANAGERIAL NEWS", (255, 166, 0), (255, 94, 0)
+    if any(_contains_phrase(text, w) for w in ("injury", "injured", "ruled out", "surgery", "suspended", "ban", "banned", "red card")):
+        return "INJURY & TEAM NEWS", (255, 71, 102), (255, 138, 91)
+    if any(_contains_phrase(text, w) for w in ("beats", "beat", "defeats", "defeated", "win", "wins", "draw", "draws", "thrash", "stuns", "shocks", "scores", "scored", "goal", "goals", "semi-final", "final", "cup", "trophy", "title")):
+        return "MATCH REPORT", (0, 229, 184), (38, 208, 124)
+    if any(_contains_phrase(text, w) for w in ("official", "confirmed", "signs", "signed", "signing", "joins", "joined", "move", "transfer", "contract", "deal agreed")):
+        return "TRANSFER UPDATE", (255, 196, 0), (0, 229, 184)
+    if _contains_phrase(text, "champions league"):
+        return "CHAMPIONS LEAGUE", (56, 189, 248), (99, 102, 241)
+    if _contains_phrase(text, "premier league"):
+        return "PREMIER LEAGUE", (0, 229, 184), (168, 85, 247)
+    if _contains_phrase(text, "world cup"):
+        return "WORLD CUP", (255, 196, 0), (0, 229, 184)
+    return None
+
+
 def classify_story(title: str, summary: str = "") -> dict:
     """Determine broadcast badge label, accent palette, and dynamic hashtags."""
+    title_low = clean_text(title).lower()
     text = f"{title} {summary}".lower()
 
-    badge = "FOOTBALL NEWS"
-    accent = (0, 229, 184)      # Electric teal
-    accent_alt = (0, 168, 255)  # Sky blue
-
-    if any(_contains_phrase(text, w) for w in ("sacked", "dismissed", "resigns", "resigned", "appointed", "manager", "head coach")):
-        badge = "MANAGERIAL NEWS"
-        accent = (255, 166, 0)
-        accent_alt = (255, 94, 0)
-    elif any(_contains_phrase(text, w) for w in ("injury", "injured", "ruled out", "surgery", "suspended", "ban", "banned", "red card")):
-        badge = "INJURY & TEAM NEWS"
-        accent = (255, 71, 102)
-        accent_alt = (255, 138, 91)
-    elif any(_contains_phrase(text, w) for w in ("official", "confirmed", "signs", "signed", "signing", "joins", "joined", "contract", "deal agreed", "transfer")):
-        badge = "TRANSFER UPDATE"
-        accent = (255, 196, 0)
-        accent_alt = (0, 229, 184)
-    elif any(_contains_phrase(text, w) for w in ("beats", "beat", "defeats", "defeated", "win", "wins", "draw", "draws", "thrash", "stuns", "goal", "goals", "semi-final", "final")):
-        badge = "MATCH REPORT"
+    detected = _detect_badge_and_palette(title_low) or _detect_badge_and_palette(text)
+    if detected:
+        badge, accent, accent_alt = detected
+    else:
+        badge = "FOOTBALL NEWS"
         accent = (0, 229, 184)
-        accent_alt = (38, 208, 124)
-    elif _contains_phrase(text, "champions league"):
-        badge = "CHAMPIONS LEAGUE"
-        accent = (56, 189, 248)
-        accent_alt = (99, 102, 241)
-    elif _contains_phrase(text, "premier league"):
-        badge = "PREMIER LEAGUE"
-        accent = (0, 229, 184)
-        accent_alt = (168, 85, 247)
-    elif _contains_phrase(text, "world cup"):
-        badge = "WORLD CUP"
-        accent = (255, 196, 0)
-        accent_alt = (0, 229, 184)
+        accent_alt = (0, 168, 255)
 
     hashtags = ["#Football", "#FootballNews", "#Shorts", "#Matchwire"]
     tags = [
