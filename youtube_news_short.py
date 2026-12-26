@@ -1,9 +1,9 @@
+import asyncio
 import html
 import json
 import re
 import subprocess
 import sys
-import textwrap
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
@@ -19,22 +19,23 @@ from news_filter import (
 )
 
 # ==========================================
-# MATCHWIRE — BROADCAST FOOTBALL SHORT
+# MATCHWIRE — STUDIO BROADCAST SHORT v3
 # ==========================================
 
 WIDTH = 1080
 HEIGHT = 1920
 FPS = 30
 
-# 3 scenes with 0.5s smoothleft xfade => 8.0 + 9.0 + 5.5 - 1.0 = 21.5s total
-SCENE_1_DUR = 8.0
-SCENE_2_DUR = 9.0
-SCENE_3_DUR = 5.5
-XFADE_DUR = 0.5
-TOTAL_DUR = SCENE_1_DUR + SCENE_2_DUR + SCENE_3_DUR - (2 * XFADE_DUR)
+DEFAULT_D1 = 7.5
+DEFAULT_D2 = 8.5
+DEFAULT_D3 = 5.0
+XFADE_DUR = 0.45
+
+TTS_VOICE = "en-GB-RyanNeural"
+TTS_RATE = "+6%"
 
 OUTPUT = "matchwire_news_short.mp4"
-BGM_PATH = Path("music/matchwire_bgm.mp3")
+BGM_PATH = Path(__file__).resolve().parent / "music" / "matchwire_bgm.mp3"
 LOGO_PATH = Path(__file__).resolve().parent / "assets" / "matchwire_logo.png"
 
 FEEDS = [
@@ -224,8 +225,7 @@ def _fetch_espn_api_details(article_url: str, title: str) -> dict:
         for item in data.get("articles", []):
             web_url = ((item.get("links") or {}).get("web") or {}).get("href", "")
             headline = clean_text(item.get("headline", "")).lower()
-            matched = (story_id and story_id in web_url) or (norm_target and norm_target == headline)
-            if not matched:
+            if not ((story_id and story_id in web_url) or (norm_target and norm_target == headline)):
                 continue
             images = item.get("images") or []
             if images and isinstance(images[0], dict):
@@ -315,7 +315,7 @@ def fetch_article_details(article_url: str, title: str) -> dict:
     return result
 
 
-def _truncate_sentence(text: str, max_chars: int = 220) -> str:
+def _truncate_sentence(text: str, max_chars: int = 210) -> str:
     text = clean_text(text)
     if len(text) <= max_chars:
         return text
@@ -333,7 +333,7 @@ def _format_bullets(paragraphs: list[str]) -> list[str]:
         for sentence in sentences:
             if len(sentence) < 32:
                 continue
-            bullets.append(_truncate_sentence(sentence, 220))
+            bullets.append(_truncate_sentence(sentence, 210))
             if len(bullets) >= 3:
                 return bullets
     return bullets
@@ -380,19 +380,15 @@ def _download_image(url: str, referer: str | None = None) -> Path | None:
 def _build_stadium_fallback(accent: tuple[int, int, int]) -> Path:
     """Create a rich procedural stadium floodlight backdrop if article image is unavailable."""
     img = Image.new("RGB", (WIDTH, HEIGHT), (8, 13, 22))
-    draw = ImageDraw.Draw(img, "RGBA")
-
-    # Atmospheric top spotlight glow
     glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
-    gdraw.ellipse((140, -180, 940, 680), fill=(*accent, 55))
-    gdraw.ellipse((240, 260, 840, 920), fill=(16, 85, 70, 45))
+    gdraw.ellipse((140, -180, 940, 680), fill=(*accent, 65))
+    gdraw.ellipse((240, 260, 840, 920), fill=(16, 85, 70, 50))
     glow = glow.filter(ImageFilter.GaussianBlur(95))
     img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
 
-    # Subtle tactical pitch lines
     pdraw = ImageDraw.Draw(img, "RGBA")
-    line_col = (255, 255, 255, 18)
+    line_col = (255, 255, 255, 24)
     pdraw.rectangle((80, 180, WIDTH - 80, 1280), outline=line_col, width=3)
     pdraw.line((80, 730, WIDTH - 80, 730), fill=line_col, width=3)
     pdraw.ellipse((390, 580, 690, 880), outline=line_col, width=3)
@@ -411,7 +407,6 @@ def enrich_article(article: dict) -> dict:
     rss_image = enriched.get("image")
     img_path = None
 
-    # Skip tiny Guardian RSS thumbnails (?width=140) upfront so we get full og:image
     if rss_image and "width=140" not in rss_image:
         img_path = _download_image(rss_image, referer=link)
 
@@ -421,7 +416,6 @@ def enrich_article(article: dict) -> dict:
         img_path = _download_image(details["image"], referer=link)
 
     if img_path is None and rss_image:
-        # Last chance with original RSS image if og:image failed
         img_path = _download_image(rss_image, referer=link)
 
     existing_summary = clean_text(enriched.get("summary", ""))
@@ -529,6 +523,86 @@ def get_latest_news() -> dict:
 
 
 # ==========================================
+# SPORTS ANCHOR VOICEOVER (EDGE-TTS)
+# ==========================================
+
+def _clean_for_speech(text: str) -> str:
+    text = clean_text(text)
+    replacements = (
+        (r"\bvs\.?\b", "versus"),
+        (r"\bv\b", "versus"),
+        (r"\bMan Utd\b", "Manchester United"),
+        (r"\bMan City\b", "Manchester City"),
+        (r"\bU\.S\.\b", "US"),
+        (r"\bEFL\b", "E F L"),
+        (r"\bUWCL\b", "Women's Champions League"),
+        (r"\bPSG\b", "P S G"),
+        (r"\s*[-–—]\s*live\b", ""),
+    )
+    for pat, repl in replacements:
+        text = re.sub(pat, repl, text, flags=re.I)
+    text = text.replace("...", ".").strip(" '\"“”‘’")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _probe_duration(media_path: Path) -> float:
+    out = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(media_path),
+        ],
+        text=True,
+    ).strip()
+    return float(out)
+
+
+async def _synth_clip(text: str, out_path: Path) -> None:
+    import edge_tts
+
+    comm = edge_tts.Communicate(text, TTS_VOICE, rate=TTS_RATE)
+    await comm.save(str(out_path))
+
+
+def generate_voiceover(article: dict) -> dict | None:
+    """Synthesize British sports-anchor narration clips for Scenes 1-3."""
+    badge = article["classification"]["badge"].title()
+    headline = _clean_for_speech(article["title"])
+    source = clean_text(article["source"])
+
+    bullets = article.get("bullets") or []
+    spoken_bullets = [_clean_for_speech(b) for b in bullets[:2] if b]
+    if spoken_bullets:
+        body_script = " ".join(spoken_bullets)
+    else:
+        body_script = f"{source} reports major developments on this {badge.lower()} story. Check the link in the description for full coverage."
+
+    scripts = [
+        f"{badge}. {headline}.",
+        body_script,
+        "Follow Matchwire for more football updates.",
+    ]
+
+    paths = [Path("matchwire_vo_1.mp3"), Path("matchwire_vo_2.mp3"), Path("matchwire_vo_3.mp3")]
+
+    try:
+        import edge_tts  # noqa: F401
+
+        async def _run_all():
+            for txt, path in zip(scripts, paths):
+                await _synth_clip(txt, path)
+
+        asyncio.run(_run_all())
+        durations = [_probe_duration(p) for p in paths]
+        return {"paths": paths, "durations": durations}
+    except Exception as exc:
+        print(f"⚠️ Voiceover skipped (falling back to BGM only): {exc}")
+        return None
+
+
+# ==========================================
 # GRAPHICS & HUD RENDERING
 # ==========================================
 
@@ -550,15 +624,15 @@ def _wrap_for_pixel_width(draw: ImageDraw.ImageDraw, text: str, fnt: ImageFont.F
     return lines
 
 
-def _fit_headline(draw: ImageDraw.ImageDraw, text: str, max_width: int, max_lines: int = 5):
-    for size in (60, 54, 48, 43, 38):
+def _fit_headline(draw: ImageDraw.ImageDraw, text: str, max_width: int, max_lines: int = 4):
+    for size in (56, 50, 45, 41, 37):
         fnt = load_font("black", size)
         lines = _wrap_for_pixel_width(draw, text, fnt, max_width)
         if len(lines) <= max_lines:
             return fnt, lines, int(size * 1.18)
-    fnt = load_font("black", 38)
+    fnt = load_font("black", 37)
     lines = _wrap_for_pixel_width(draw, text, fnt, max_width)[:max_lines]
-    return fnt, lines, 45
+    return fnt, lines, 44
 
 
 def _draw_pill(
@@ -573,7 +647,6 @@ def _draw_pill(
     outline: tuple[int, int, int, int] | None = None,
     dot_color: tuple[int, int, int, int] | None = None,
 ) -> int:
-    """Draw a rounded broadcast badge pill and return its right x-coordinate."""
     x, y = xy
     bbox = draw.textbbox((0, 0), text, font=fnt)
     tw = bbox[2] - bbox[0]
@@ -601,12 +674,12 @@ def _draw_header(draw: ImageDraw.ImageDraw, badge_text: str, accent: tuple[int, 
 
     next_x = _draw_pill(
         draw,
-        (68, 156),
+        (68, 150),
         "MATCHWIRE",
         brand_font,
-        bg_color=(12, 19, 30, 225),
+        bg_color=(12, 19, 30, 232),
         text_color=(248, 250, 252, 255),
-        outline=(*accent, 210),
+        outline=(*accent, 220),
         dot_color=(255, 59, 92, 255),
         pad_x=22,
         pad_y=12,
@@ -614,7 +687,7 @@ def _draw_header(draw: ImageDraw.ImageDraw, badge_text: str, accent: tuple[int, 
 
     _draw_pill(
         draw,
-        (next_x + 14, 156),
+        (next_x + 14, 150),
         badge_text.upper(),
         badge_font,
         bg_color=(*accent, 245),
@@ -629,32 +702,74 @@ def _draw_header(draw: ImageDraw.ImageDraw, badge_text: str, accent: tuple[int, 
         tw = bbox[2] - bbox[0]
         _draw_pill(
             draw,
-            (932 - (tw + 36), 158),
+            (932 - (tw + 36), 152),
             right_tag,
             tag_font,
-            bg_color=(12, 19, 30, 200),
-            text_color=(210, 220, 230, 255),
-            outline=(255, 255, 255, 55),
+            bg_color=(12, 19, 30, 215),
+            text_color=(215, 225, 235, 255),
+            outline=(255, 255, 255, 65),
             pad_x=18,
             pad_y=11,
         )
 
 
+def _draw_subtle_grid(img: Image.Image, accent: tuple[int, int, int]) -> Image.Image:
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    for x in range(0, WIDTH, 90):
+        d.line((x, 0, x, HEIGHT), fill=(255, 255, 255, 8), width=1)
+    for y in range(0, HEIGHT, 90):
+        d.line((0, y, WIDTH, y), fill=(255, 255, 255, 8), width=1)
+    d.line((0, 320, WIDTH, 160), fill=(*accent, 24), width=3)
+    d.line((0, 1560, WIDTH, 1400), fill=(*accent, 20), width=3)
+    return Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+
+
+def prepare_media_layers(image_path: str, accent: tuple[int, int, int]) -> dict:
+    src = Image.open(image_path).convert("RGB")
+
+    # Sharp 16:9-ish framed hero photo (864x504) keeping full width of match action visible
+    hero = ImageOps.fit(src, (864, 504), method=Image.Resampling.LANCZOS, centering=(0.5, 0.30))
+    hero_path = Path("matchwire_hero_1.jpg")
+    hero.save(hero_path, "JPEG", quality=94)
+
+    # Ambient blurred Scene 1 backdrop (540x960 for fast smooth zoompan)
+    bg1 = ImageOps.fit(src, (540, 960), method=Image.Resampling.LANCZOS, centering=(0.5, 0.4))
+    bg1 = bg1.filter(ImageFilter.GaussianBlur(22))
+    bg1 = Image.alpha_composite(bg1.convert("RGBA"), Image.new("RGBA", (540, 960), (8, 13, 22, 180))).convert("RGB")
+    bg1_path = Path("matchwire_bg_1.jpg")
+    bg1.save(bg1_path, "JPEG", quality=90)
+
+    # Scene 2 blurred dark broadcast studio backdrop
+    bg2 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    bg2 = bg2.filter(ImageFilter.GaussianBlur(28))
+    bg2 = Image.alpha_composite(bg2.convert("RGBA"), Image.new("RGBA", (WIDTH, HEIGHT), (8, 13, 22, 196))).convert("RGB")
+    bg2 = _draw_subtle_grid(bg2, accent).resize((540, 960), Image.Resampling.LANCZOS)
+    bg2_path = Path("matchwire_bg_2.jpg")
+    bg2.save(bg2_path, "JPEG", quality=90)
+
+    # Scene 3 stadium emerald spotlight backdrop
+    bg3 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    bg3 = bg3.filter(ImageFilter.GaussianBlur(36))
+    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((120, 260, 960, 1120), fill=(*accent, 58))
+    glow = glow.filter(ImageFilter.GaussianBlur(110))
+    bg3 = Image.alpha_composite(bg3.convert("RGBA"), Image.new("RGBA", (WIDTH, HEIGHT), (7, 11, 19, 208)))
+    bg3 = Image.alpha_composite(bg3, glow).convert("RGB").resize((540, 960), Image.Resampling.LANCZOS)
+    bg3_path = Path("matchwire_bg_3.jpg")
+    bg3.save(bg3_path, "JPEG", quality=90)
+
+    return {"hero1": hero_path, "bg1": bg1_path, "bg2": bg2_path, "bg3": bg3_path}
+
+
 def _draw_emblem(size: int, accent: tuple[int, int, int]) -> Image.Image:
-    """Render an anti-aliased geometric Matchwire shield/pulse emblem using 4x supersampling."""
     scale = 4
     s = size * scale
     emblem = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(emblem)
-
     cx, cy = s // 2, s // 2
     r_outer = int(s * 0.44)
-    r_inner = int(s * 0.36)
-
     d.ellipse((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), fill=(12, 20, 32, 240), outline=(*accent, 255), width=14)
-    d.ellipse((cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner), outline=(255, 255, 255, 45), width=6)
-
-    # Stylized broadcast M / pulse waveform inside emblem
     pts = [
         (cx - int(s * 0.22), cy + int(s * 0.12)),
         (cx - int(s * 0.12), cy - int(s * 0.14)),
@@ -663,42 +778,10 @@ def _draw_emblem(size: int, accent: tuple[int, int, int]) -> Image.Image:
         (cx + int(s * 0.22), cy + int(s * 0.12)),
     ]
     d.line(pts, fill=(*accent, 255), width=22, joint="curve")
-
     return emblem.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def prepare_backgrounds(image_path: str, accent: tuple[int, int, int]) -> tuple[Path, Path, Path]:
-    src = Image.open(image_path).convert("RGB")
-
-    # BG 1: Clean upper-focused full-bleed crop for Scene 1 Hero
-    bg1 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.28))
-    bg1_path = Path("matchwire_bg_1.jpg")
-    bg1.save(bg1_path, "JPEG", quality=92)
-
-    # BG 2: Blurred, darkened atmospheric backdrop for Scene 2 Facts
-    bg2 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-    bg2 = bg2.filter(ImageFilter.GaussianBlur(28))
-    dark2 = Image.new("RGBA", (WIDTH, HEIGHT), (8, 13, 22, 185))
-    bg2 = Image.alpha_composite(bg2.convert("RGBA"), dark2).convert("RGB")
-    bg2_path = Path("matchwire_bg_2.jpg")
-    bg2.save(bg2_path, "JPEG", quality=90)
-
-    # BG 3: Deep stadium spotlight backdrop for Scene 3 Outro
-    bg3 = ImageOps.fit(src, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-    bg3 = bg3.filter(ImageFilter.GaussianBlur(36))
-    dark3 = Image.new("RGBA", (WIDTH, HEIGHT), (7, 11, 19, 205))
-    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).ellipse((120, 320, 960, 1180), fill=(*accent, 52))
-    glow = glow.filter(ImageFilter.GaussianBlur(110))
-    bg3 = Image.alpha_composite(bg3.convert("RGBA"), dark3)
-    bg3 = Image.alpha_composite(bg3, glow).convert("RGB")
-    bg3_path = Path("matchwire_bg_3.jpg")
-    bg3.save(bg3_path, "JPEG", quality=90)
-
-    return bg1_path, bg2_path, bg3_path
-
-
-def create_hud_overlays(article: dict) -> tuple[Path, Path, Path]:
+def create_hud_overlays(article: dict) -> dict:
     cls = article["classification"]
     accent = cls["accent"]
     badge = cls["badge"]
@@ -707,105 +790,108 @@ def create_hud_overlays(article: dict) -> tuple[Path, Path, Path]:
     bullets = article.get("bullets") or []
 
     # ------------------------------------------
-    # HUD 1 — HERO BREAKING NEWS
+    # SCENE 1 TOP FRAME (Header + Rounded Bezel Window around 864x504 hero at x=68, y=246)
     # ------------------------------------------
-    hud1 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    d1 = ImageDraw.Draw(hud1)
+    hud1_frame = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    df = ImageDraw.Draw(hud1_frame)
+    df.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
+    _draw_header(df, badge, accent, right_tag="BREAKING")
 
-    # Top contrast scrim
-    for y in range(0, 300):
-        alpha = int(205 * (1 - y / 300) ** 1.4)
-        d1.line((0, y, WIDTH, y), fill=(8, 13, 22, alpha))
+    # Mask square corners of hero photo (68, 246, 932, 750) using rounded bezel frame
+    hx0, hy0, hx1, hy1 = 68, 246, 932, 750
+    corner_mask = Image.new("L", (WIDTH, HEIGHT), 0)
+    ImageDraw.Draw(corner_mask).rectangle((hx0, hy0, hx1, hy1), fill=255)
+    ImageDraw.Draw(corner_mask).rounded_rectangle((hx0, hy0, hx1, hy1), radius=26, fill=0)
+    bezel_patch = Image.new("RGBA", (WIDTH, HEIGHT), (10, 16, 26, 255))
+    bezel_patch.putalpha(corner_mask)
+    hud1_frame = Image.alpha_composite(hud1_frame, bezel_patch)
 
-    # Bottom smooth fade scrim for headline card
-    for y in range(680, HEIGHT):
-        if y < 1040:
-            ratio = (y - 680) / 360.0
-            alpha = int(242 * (ratio ** 1.35))
-        else:
-            alpha = 242
-        d1.line((0, y, WIDTH, y), fill=(8, 13, 22, alpha))
+    df = ImageDraw.Draw(hud1_frame)
+    df.rounded_rectangle((hx0, hy0, hx1, hy1), radius=26, outline=(*accent, 210), width=4)
 
-    # Progress bar dark track at top edge (y=0..8)
-    d1.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
-
-    _draw_header(d1, badge, accent, right_tag="LATEST")
-
-    headline_font, headline_lines, line_step = _fit_headline(d1, title, max_width=820, max_lines=5)
-    total_text_h = len(headline_lines) * line_step
-    start_y = max(920, min(1160, 1370 - total_text_h))
-
-    # Glowing vertical accent bar next to headline
-    d1.rounded_rectangle((68, start_y + 8, 78, start_y + total_text_h - 8), radius=5, fill=(*accent, 255))
-
-    y_cur = start_y
-    for line in headline_lines:
-        d1.text((100, y_cur + 3), line, font=headline_font, fill=(0, 0, 0, 195))
-        d1.text((98, y_cur), line, font=headline_font, fill=(248, 250, 252, 255))
-        y_cur += line_step
-
-    # Source bar inside safe zone
-    meta_font = load_font("semibold", 26)
+    # Small source watermark inside bottom-left of photo frame
     _draw_pill(
-        d1,
-        (68, 1425),
-        f"SOURCE: {source}",
-        meta_font,
-        bg_color=(18, 28, 44, 225),
-        text_color=(215, 225, 235, 255),
-        outline=(*accent, 140),
-        pad_x=24,
-        pad_y=13,
+        df,
+        (hx0 + 18, hy1 - 56),
+        source,
+        load_font("bold", 19),
+        bg_color=(8, 13, 22, 210),
+        text_color=(240, 245, 250, 255),
+        pad_x=16,
+        pad_y=7,
     )
 
-    hud1_path = Path("matchwire_hud_1.png")
-    hud1.save(hud1_path)
+    hud1_frame_path = Path("matchwire_hud_1_frame.png")
+    hud1_frame.save(hud1_frame_path)
 
     # ------------------------------------------
-    # HUD 2 — KEY DETAILS / WHAT HAPPENED
+    # SCENE 1 ANIMATED LOWER-THIRD HEADLINE CARD
     # ------------------------------------------
-    hud2 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    d2 = ImageDraw.Draw(hud2)
+    hud1_card = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    dc = ImageDraw.Draw(hud1_card)
 
+    headline_font, headline_lines, line_step = _fit_headline(dc, title, max_width=780, max_lines=4)
+    card_top = 790
+    text_block_h = len(headline_lines) * line_step
+    card_bottom = min(1495, max(1180, card_top + 78 + text_block_h + 106))
+
+    dc.rounded_rectangle((68, card_top, 932, card_bottom), radius=28, fill=(10, 17, 28, 232), outline=(*accent, 150), width=3)
+    # Top accent bar
+    dc.rounded_rectangle((100, card_top + 32, 215, card_top + 40), radius=4, fill=(*accent, 255))
+
+    y_cur = card_top + 64
+    dc.rounded_rectangle((100, y_cur + 6, 108, y_cur + text_block_h - 8), radius=4, fill=(*accent, 255))
+    for line in headline_lines:
+        dc.text((130, y_cur + 3), line, font=headline_font, fill=(0, 0, 0, 190))
+        dc.text((128, y_cur), line, font=headline_font, fill=(248, 250, 252, 255))
+        y_cur += line_step
+
+    # Studio lower-third ticker bar inside bottom of card
+    ticker_y0 = card_bottom - 68
+    dc.rounded_rectangle((96, ticker_y0, 904, card_bottom - 22), radius=14, fill=(*accent, 34), outline=(*accent, 110), width=2)
+    ticker_font = load_font("bold", 21)
+    dc.text((118, ticker_y0 + 11), f"MATCHWIRE LIVE   •   {badge}   •   VIA {source}", font=ticker_font, fill=(*accent, 255))
+
+    hud1_card_path = Path("matchwire_hud_1_card.png")
+    hud1_card.save(hud1_card_path)
+
+    # ------------------------------------------
+    # SCENE 2 BASE + STAGGERED BULLET OVERLAYS
+    # ------------------------------------------
+    hud2_base = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d2 = ImageDraw.Draw(hud2_base)
     d2.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
     _draw_header(d2, "WHAT HAPPENED", accent, right_tag=source)
-
-    # Frosted dark glass card inside safe zone — precompute bullets layout so card hugs content cleanly
-    recap_font = load_font("bold", 34)
-    recap_lines = _wrap_for_pixel_width(d2, title, recap_font, 780)[:3]
 
     if not bullets:
         bullets = [
             f"{source} reports major developments in this {badge.lower()} story.",
             "Tap the link in the description for the complete official article and full match coverage.",
         ]
+    bullets = bullets[:3]
 
+    recap_font = load_font("bold", 34)
+    recap_lines = _wrap_for_pixel_width(d2, title, recap_font, 780)[:3]
     header_h = 46 + len(recap_lines) * 44 + 16 + 44
     max_card_bottom = 1495
-    avail_h = max_card_bottom - (256 + header_h + 45)
-    bullet_font_size = 35 if len(bullets) == 1 else (32 if len(bullets) == 2 else 29)
-    num_font = load_font("black", 22)
+    avail_h = max_card_bottom - (256 + header_h + 95)
 
-    rendered_bullets: list[list[str]] = []
-    b_font = load_font("medium", bullet_font_size)
-    b_line_h = int(bullet_font_size * 1.36)
-
+    bullet_font_size = 34 if len(bullets) == 1 else (31 if len(bullets) == 2 else 28)
     while bullet_font_size >= 23:
         b_font = load_font("medium", bullet_font_size)
         b_line_h = int(bullet_font_size * 1.36)
-        rendered_bullets = [_wrap_for_pixel_width(d2, b, b_font, 700)[:5] for b in bullets]
-        total_est = sum(max(len(lines) * b_line_h, 52) + 36 for lines in rendered_bullets)
+        rendered_bullets = [_wrap_for_pixel_width(d2, b, b_font, 695)[:5] for b in bullets]
+        total_est = sum(max(len(lines) * b_line_h, 54) + 34 for lines in rendered_bullets)
         if total_est <= avail_h:
             break
         bullet_font_size -= 2
 
-    content_h = sum(max(len(lines) * b_line_h, 52) + 36 for lines in rendered_bullets)
-    card_h = min(max_card_bottom - 256, max(540, header_h + content_h + 40))
-    # Vertically balance the glass card inside the safe zone (y: 260..1495)
-    card_top = 260 + max(0, (1220 - card_h) // 4)
+    content_h = sum(max(len(lines) * b_line_h, 54) + 34 for lines in rendered_bullets)
+    card_h = min(max_card_bottom - 256, max(480, header_h + content_h + 96))
+    card_top = 256 + max(0, (1220 - card_h) // 4)
     card_bottom = min(max_card_bottom, card_top + card_h)
 
-    d2.rounded_rectangle((68, card_top, 932, card_bottom), radius=30, fill=(11, 18, 30, 224), outline=(*accent, 135), width=3)
+    d2.rounded_rectangle((68, card_top, 932, card_bottom), radius=30, fill=(11, 18, 30, 228), outline=(*accent, 145), width=3)
 
     cy = card_top + 46
     for line in recap_lines:
@@ -817,12 +903,24 @@ def create_hud_overlays(article: dict) -> tuple[Path, Path, Path]:
     d2.rectangle((258, cy + 2, 892, cy + 4), fill=(255, 255, 255, 35))
     cy += 38
 
+    # Broadcast footer inside Scene 2 card
+    d2.rounded_rectangle((104, card_bottom - 66, 896, card_bottom - 24), radius=12, fill=(255, 255, 255, 14))
+    d2.text((124, card_bottom - 56), f"MATCHWIRE REPORT   •   SOURCE: {source}", font=load_font("bold", 20), fill=(*accent, 255))
+
+    hud2_base_path = Path("matchwire_hud_2_base.png")
+    hud2_base.save(hud2_base_path)
+
+    bullet_paths: list[Path] = []
+    num_font = load_font("black", 22)
     for idx, wrapped in enumerate(rendered_bullets, start=1):
+        b_img = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(b_img)
+
         badge_box = (108, cy + 4, 160, cy + 48)
-        d2.rounded_rectangle(badge_box, radius=12, fill=(*accent, 38), outline=(*accent, 200), width=2)
+        bd.rounded_rectangle(badge_box, radius=12, fill=(*accent, 42), outline=(*accent, 215), width=2)
         num_str = f"0{idx}"
-        nb = d2.textbbox((0, 0), num_str, font=num_font)
-        d2.text(
+        nb = bd.textbbox((0, 0), num_str, font=num_font)
+        bd.text(
             (108 + (52 - (nb[2] - nb[0])) // 2, cy + 4 + (44 - (nb[3] - nb[1])) // 2 - nb[1]),
             num_str,
             font=num_font,
@@ -831,159 +929,202 @@ def create_hud_overlays(article: dict) -> tuple[Path, Path, Path]:
 
         text_y = cy
         for line in wrapped:
-            d2.text((182, text_y), line, font=b_font, fill=(228, 236, 244, 255))
+            bd.text((182, text_y), line, font=b_font, fill=(234, 240, 246, 255))
             text_y += b_line_h
 
-        cy = max(text_y + 32, cy + 80)
-        if cy > card_bottom - 40:
+        bp = Path(f"matchwire_hud_2_b{idx}.png")
+        b_img.save(bp)
+        bullet_paths.append(bp)
+
+        cy = max(text_y + 30, cy + 78)
+        if cy > card_bottom - 95:
             break
 
-    hud2_path = Path("matchwire_hud_2.png")
-    hud2.save(hud2_path)
-
     # ------------------------------------------
-    # HUD 3 — MATCHWIRE CTA OUTRO
+    # SCENE 3 — MATCHWIRE OFFICIAL LOGO OUTRO
     # ------------------------------------------
     hud3 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     d3 = ImageDraw.Draw(hud3)
-
     d3.rectangle((0, 0, WIDTH, 8), fill=(255, 255, 255, 45))
 
-    center_x = 520  # Visually centered while staying clear of right-side Shorts buttons
-
+    center_x = 520
     if LOGO_PATH.exists():
         logo_size = 520
         logo_img = Image.open(LOGO_PATH).convert("RGBA").resize(
             (logo_size, logo_size), Image.Resampling.LANCZOS
         )
-        # Soft atmospheric glow behind the official Matchwire circular badge
         badge_glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
         ImageDraw.Draw(badge_glow).ellipse(
             (center_x - 275, 255, center_x + 275, 805),
-            fill=(*accent, 75),
+            fill=(*accent, 80),
         )
         badge_glow = badge_glow.filter(ImageFilter.GaussianBlur(55))
         hud3 = Image.alpha_composite(hud3, badge_glow)
         hud3.alpha_composite(logo_img, (center_x - logo_size // 2, 270))
         d3 = ImageDraw.Draw(hud3)
-        card_top = 860
+        outro_card_top = 860
     else:
         emblem = _draw_emblem(190, accent)
         hud3.alpha_composite(emblem, (center_x - 95, 390))
-
         brand_big = load_font("black", 76)
         bw = d3.textbbox((0, 0), "MATCHWIRE", font=brand_big)
         d3.text((center_x - (bw[2] - bw[0]) // 2, 625), "MATCHWIRE", font=brand_big, fill=(248, 250, 252, 255))
+        outro_card_top = 840
 
-        sub_font = load_font("bold", 28)
-        sub_text = "MAIN FOOTBALL NEWS  •  ZERO NOISE"
-        sw = d3.textbbox((0, 0), sub_text, font=sub_font)
-        d3.text((center_x - (sw[2] - sw[0]) // 2, 730), sub_text, font=sub_font, fill=(*accent, 255))
-        card_top = 840
-
-    # Clean glass CTA panel
-    d3.rounded_rectangle((100, card_top, 940, card_top + 450), radius=30, fill=(12, 20, 32, 224), outline=(*accent, 145), width=3)
+    d3.rounded_rectangle((100, outro_card_top, 940, outro_card_top + 440), radius=30, fill=(12, 20, 32, 228), outline=(*accent, 155), width=3)
 
     cta_h = load_font("bold", 40)
     cta_b = load_font("medium", 30)
     for txt, y_off, fnt, col in (
-        ("Follow @matchwirenews", 60, cta_h, (248, 250, 252, 255)),
-        (f"Source: {source}", 155, cta_b, (205, 216, 226, 255)),
-        ("Full article link in description", 225, cta_b, (205, 216, 226, 255)),
-        ("Subscribe for daily football updates", 325, load_font("bold", 30), (*accent, 255)),
+        ("Follow @matchwirenews", 58, cta_h, (248, 250, 252, 255)),
+        (f"Source: {source}", 150, cta_b, (205, 216, 226, 255)),
+        ("Full article link in description", 218, cta_b, (205, 216, 226, 255)),
+        ("Subscribe for daily football updates", 318, load_font("bold", 30), (*accent, 255)),
     ):
         bb = d3.textbbox((0, 0), txt, font=fnt)
-        d3.text((center_x - (bb[2] - bb[0]) // 2, card_top + y_off), txt, font=fnt, fill=col)
+        d3.text((center_x - (bb[2] - bb[0]) // 2, outro_card_top + y_off), txt, font=fnt, fill=col)
 
     hud3_path = Path("matchwire_hud_3.png")
     hud3.save(hud3_path)
 
-    return hud1_path, hud2_path, hud3_path
+    return {
+        "hud1_frame": hud1_frame_path,
+        "hud1_card": hud1_card_path,
+        "hud2_base": hud2_base_path,
+        "hud2_bullets": bullet_paths,
+        "hud3": hud3_path,
+    }
 
 
 # ==========================================
 # VIDEO RENDERING WITH FFMPEG
 # ==========================================
 
-def create_video(
-    bg_paths: tuple[Path, Path, Path],
-    hud_paths: tuple[Path, Path, Path],
-    accent: tuple[int, int, int],
-) -> None:
-    bg1, bg2, bg3 = bg_paths
-    hud1, hud2, hud3 = hud_paths
+def create_video(media: dict, huds: dict, accent: tuple[int, int, int], voiceover: dict | None) -> float:
+    if voiceover:
+        d1 = round(max(6.0, voiceover["durations"][0] + 0.9), 2)
+        d2 = round(max(6.5, voiceover["durations"][1] + 1.0), 2)
+        d3 = round(max(4.5, voiceover["durations"][2] + 1.1), 2)
+    else:
+        d1, d2, d3 = DEFAULT_D1, DEFAULT_D2, DEFAULT_D3
 
-    f1 = int(SCENE_1_DUR * FPS)
-    f2 = int(SCENE_2_DUR * FPS)
-    f3 = int(SCENE_3_DUR * FPS)
+    total_dur = round(d1 + d2 + d3 - (2 * XFADE_DUR), 2)
+    f1 = int(round(d1 * FPS))
+    f2 = int(round(d2 * FPS))
+    f3 = int(round(d3 * FPS))
     accent_hex = "0x{:02x}{:02x}{:02x}".format(*accent)
 
     inputs = [
-        "-i", str(bg1),
-        "-loop", "1", "-framerate", str(FPS), "-t", str(SCENE_1_DUR), "-i", str(hud1),
-        "-i", str(bg2),
-        "-loop", "1", "-framerate", str(FPS), "-t", str(SCENE_2_DUR), "-i", str(hud2),
-        "-i", str(bg3),
-        "-loop", "1", "-framerate", str(FPS), "-t", str(SCENE_3_DUR), "-i", str(hud3),
+        "-i", str(media["bg1"]),
+        "-i", str(media["hero1"]),
+        "-loop", "1", "-framerate", str(FPS), "-t", str(d1), "-i", str(huds["hud1_frame"]),
+        "-loop", "1", "-framerate", str(FPS), "-t", str(d1), "-i", str(huds["hud1_card"]),
+        "-i", str(media["bg2"]),
+        "-loop", "1", "-framerate", str(FPS), "-t", str(d2), "-i", str(huds["hud2_base"]),
     ]
 
-    has_bgm = BGM_PATH.exists()
-    if has_bgm:
+    bullet_inputs: list[int] = []
+    next_idx = 6
+    for bp in huds["hud2_bullets"]:
+        inputs += ["-loop", "1", "-framerate", str(FPS), "-t", str(d2), "-i", str(bp)]
+        bullet_inputs.append(next_idx)
+        next_idx += 1
+
+    bg3_idx = next_idx
+    hud3_idx = next_idx + 1
+    inputs += [
+        "-i", str(media["bg3"]),
+        "-loop", "1", "-framerate", str(FPS), "-t", str(d3), "-i", str(huds["hud3"]),
+    ]
+    next_idx += 2
+
+    bgm_idx = None
+    if BGM_PATH.exists():
+        bgm_idx = next_idx
         inputs += ["-stream_loop", "-1", "-i", str(BGM_PATH)]
+        next_idx += 1
 
-    offset_1 = SCENE_1_DUR - XFADE_DUR
-    offset_2 = offset_1 + SCENE_2_DUR - XFADE_DUR
+    vo_indices: list[int] = []
+    if voiceover:
+        for vp in voiceover["paths"]:
+            inputs += ["-i", str(vp)]
+            vo_indices.append(next_idx)
+            next_idx += 1
 
-    filter_parts = [
-        # Scene 1: smooth slow push-in zoom + HUD overlay
-        f"[0:v]scale=1620:2880,zoompan=z='min(zoom+0.0005,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f1}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg0]",
-        "[bg0][1:v]overlay=0:0:shortest=1,format=yuv420p[s0]",
+    offset_1 = round(d1 - XFADE_DUR, 2)
+    offset_2 = round(offset_1 + d2 - XFADE_DUR, 2)
 
-        # Scene 2: slow subtle drift/zoom on blurred backdrop + glass card HUD
-        f"[2:v]scale=1620:2880,zoompan=z='1.04+0.04*(on/{f2})':x='(iw-iw/zoom)*0.5':y='(ih-ih/zoom)*0.5':d={f2}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg1]",
-        "[bg1][3:v]overlay=0:0:shortest=1,format=yuv420p[s1]",
+    filters = [
+        # Scene 1: Ambient zoom bg + Ken Burns sharp hero window + bezel frame + animated lower-third slide-up
+        f"[0:v]scale=810:1440,zoompan=z='min(zoom+0.0004,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f1}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg0]",
+        f"[1:v]scale=1296:756,zoompan=z='min(zoom+0.0005,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f1}:s=864x504:fps={FPS},setsar=1[hero0]",
+        "[bg0][hero0]overlay=x=68:y=246:shortest=1[s0_photo]",
+        "[s0_photo][2:v]overlay=0:0:shortest=1[s0_framed]",
+        "[s0_framed][3:v]overlay=x=0:y='if(lt(t,0.45),150*pow(1-t/0.45,3),0)':shortest=1,format=yuv420p[s0]",
 
-        # Scene 3: smooth zoom-out outro + emblem HUD
-        f"[4:v]scale=1620:2880,zoompan=z='max(1.10-0.0007*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f3}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg2]",
-        "[bg2][5:v]overlay=0:0:shortest=1,format=yuv420p[s2]",
-
-        # Smooth cross-slide transitions
-        f"[s0][s1]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_1}[x01]",
-        f"[x01][s2]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_2}[merged]",
-
-        # Animated progress bar gliding cleanly inside the top track (x: 68..932, y: 126)
-        f"color=c={accent_hex}:s=864x6:d={TOTAL_DUR}:r={FPS}[pbar]",
-        f"[merged][pbar]overlay=x='68-864+864*(t/{TOTAL_DUR})':y=126:shortest=1[rawv]",
-        "[rawv]crop=864:6:68:126[clip_unused];" if False else "[rawv]drawbox=x=0:y=126:w=68:h=6:color=0x080d16@1:t=fill,drawbox=x=932:y=126:w=148:h=6:color=0x080d16@1:t=fill,format=yuv420p[outv]",
+        # Scene 2: Studio grid backdrop + base glass card + staggered bullet fade-ins
+        f"[4:v]scale=810:1440,zoompan=z='1.03+0.04*(on/{f2})':x='(iw-iw/zoom)*0.5':y='(ih-ih/zoom)*0.5':d={f2}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg1]",
+        "[bg1][5:v]overlay=0:0:shortest=1[s1_cur0]",
     ]
 
-    # Wait: let's mask the progress bar cleanly without overwriting the scene background at x<68 or x>932!
-    # Instead of solid drawbox over the photo, use `geq`/crop on pbar OR pad? Even simpler:
-    # Make a 864x6 color bar and mask it with a 1080x6 transparent strip? Actually, `crop` on [pbar] with dynamic width isn't needed if we mask with `[pbar]scale=...` or simply place the full-width progress bar along y=126 across 0..1080!
-    # A full-width 6px progress bar at y=126 across 0..1080 looks even cleaner (no side masking needed)!
+    cur_label = "s1_cur0"
+    n_bullets = max(1, len(bullet_inputs))
+    for i, b_idx in enumerate(bullet_inputs):
+        delay = round(0.15 + i * ((d2 - 1.4) / n_bullets), 2)
+        next_label = f"s1_cur{i + 1}"
+        filters.append(f"[{b_idx}:v]format=rgba,fade=t=in:st={delay}:d=0.35:alpha=1[b_anim_{i}]")
+        filters.append(f"[{cur_label}][b_anim_{i}]overlay=0:0:shortest=1[{next_label}]")
+        cur_label = next_label
+    filters.append(f"[{cur_label}]format=yuv420p[s1]")
 
-    filter_parts = [
-        f"[0:v]scale=1620:2880,zoompan=z='min(zoom+0.0005,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f1}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg0]",
-        "[bg0][1:v]overlay=0:0:shortest=1,format=yuv420p[s0]",
-        f"[2:v]scale=1620:2880,zoompan=z='1.04+0.04*(on/{f2})':x='(iw-iw/zoom)*0.5':y='(ih-ih/zoom)*0.5':d={f2}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg1]",
-        "[bg1][3:v]overlay=0:0:shortest=1,format=yuv420p[s1]",
-        f"[4:v]scale=1620:2880,zoompan=z='max(1.10-0.0007*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f3}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg2]",
-        "[bg2][5:v]overlay=0:0:shortest=1,format=yuv420p[s2]",
+    # Scene 3: Zoom-out emerald spotlight + official Matchwire logo outro fade-in
+    filters += [
+        f"[{bg3_idx}:v]scale=810:1440,zoompan=z='max(1.10-0.0007*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f3}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1[bg2]",
+        f"[{hud3_idx}:v]format=rgba,fade=t=in:st=0.05:d=0.40:alpha=1[hud3_fade]",
+        "[bg2][hud3_fade]overlay=0:0:shortest=1,format=yuv420p[s2]",
+
+        # Cross-slide transitions + live top progress bar
         f"[s0][s1]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_1}[x01]",
         f"[x01][s2]xfade=transition=smoothleft:duration={XFADE_DUR}:offset={offset_2}[merged]",
-        f"color=c={accent_hex}:s={WIDTH}x8:d={TOTAL_DUR}:r={FPS}[pbar]",
-        f"[merged][pbar]overlay=x='-{WIDTH}+{WIDTH}*(t/{TOTAL_DUR})':y=0:shortest=1,format=yuv420p[outv]",
+        f"color=c={accent_hex}:s={WIDTH}x8:d={total_dur}:r={FPS}[pbar]",
+        f"[merged][pbar]overlay=x='-{WIDTH}+{WIDTH}*(t/{total_dur})':y=0:shortest=1,format=yuv420p[outv]",
     ]
 
-    if has_bgm:
-        filter_parts.append(
-            f"[6:a]volume=0.22,atrim=duration={TOTAL_DUR},"
-            f"afade=t=in:st=0:d=0.8,"
-            f"afade=t=out:st={TOTAL_DUR - 1.8}:d=1.8[bgm]"
+    # Audio mixing (Voiceover + Sidechain-Ducked BGM)
+    map_args = ["-map", "[outv]"]
+    if voiceover and bgm_idx is not None:
+        d1_ms = 300
+        d2_ms = int((offset_1 + 0.40) * 1000)
+        d3_ms = int((offset_2 + 0.35) * 1000)
+        filters += [
+            f"[{vo_indices[0]}:a]adelay={d1_ms}|{d1_ms},aresample=44100[v1]",
+            f"[{vo_indices[1]}:a]adelay={d2_ms}|{d2_ms},aresample=44100[v2]",
+            f"[{vo_indices[2]}:a]adelay={d3_ms}|{d3_ms},aresample=44100[v3]",
+            f"[v1][v2][v3]amix=inputs=3:normalize=0,volume=1.55,apad=whole_dur={total_dur}[voice_raw]",
+            "[voice_raw]asplit=2[voice_sc][voice_mix]",
+            f"[{bgm_idx}:a]aresample=44100,volume=0.25,atrim=duration={total_dur},"
+            f"afade=t=in:st=0:d=0.6,afade=t=out:st={max(0.5, total_dur - 1.5)}:d=1.5[bgm_trim]",
+            "[bgm_trim][voice_sc]sidechaincompress=threshold=0.015:ratio=5:attack=35:release=350:makeup=1[bgm_duck]",
+            "[bgm_duck][voice_mix]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[outa]",
+        ]
+        map_args += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
+    elif voiceover:
+        d1_ms = 300
+        d2_ms = int((offset_1 + 0.40) * 1000)
+        d3_ms = int((offset_2 + 0.35) * 1000)
+        filters += [
+            f"[{vo_indices[0]}:a]adelay={d1_ms}|{d1_ms},aresample=44100[v1]",
+            f"[{vo_indices[1]}:a]adelay={d2_ms}|{d2_ms},aresample=44100[v2]",
+            f"[{vo_indices[2]}:a]adelay={d3_ms}|{d3_ms},aresample=44100[v3]",
+            f"[v1][v2][v3]amix=inputs=3:normalize=0,volume=1.45,apad=whole_dur={total_dur},alimiter=limit=0.95[outa]",
+        ]
+        map_args += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
+    elif bgm_idx is not None:
+        filters.append(
+            f"[{bgm_idx}:a]volume=0.22,atrim=duration={total_dur},"
+            f"afade=t=in:st=0:d=0.8,afade=t=out:st={max(0.5, total_dur - 1.6)}:d=1.6[outa]"
         )
-        map_args = ["-map", "[outv]", "-map", "[bgm]", "-c:a", "aac", "-b:a", "192k"]
-    else:
-        map_args = ["-map", "[outv]"]
+        map_args += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
 
     command = [
         "ffmpeg",
@@ -992,9 +1133,9 @@ def create_video(
         "-y",
         "-threads", "2",
         *inputs,
-        "-filter_complex", ";".join(filter_parts),
+        "-filter_complex", ";".join(filters),
         *map_args,
-        "-t", str(TOTAL_DUR),
+        "-t", str(total_dur),
         "-c:v", "libx264",
         "-threads", "2",
         "-preset", "fast",
@@ -1005,11 +1146,12 @@ def create_video(
     ]
 
     subprocess.run(command, check=True)
+    return total_dur
 
 
 def main():
     print("=================================")
-    print("MATCHWIRE BROADCAST SHORT BUILDER")
+    print("MATCHWIRE STUDIO BROADCAST v3")
     print("=================================")
 
     if "--story-file" in sys.argv:
@@ -1060,13 +1202,15 @@ def main():
     print(f"📰 Story: {enriched['title']}")
     print(f"🏷️ Category: {cls['badge']} | Source: {enriched['source']}")
 
-    bg_paths = prepare_backgrounds(enriched["_image_path"], cls["accent"])
-    hud_paths = create_hud_overlays(enriched)
+    media = prepare_media_layers(enriched["_image_path"], cls["accent"])
+    huds = create_hud_overlays(enriched)
+    voiceover = generate_voiceover(enriched)
+    if voiceover:
+        print(f"🎙️ Sports anchor voiceover ready ({sum(voiceover['durations']):.1f}s speech)")
 
-    print(f"🎬 Rendering {TOTAL_DUR:.1f}s broadcast Short (1080x1920 @ {FPS}fps)...")
-    create_video(bg_paths, hud_paths, cls["accent"])
-
-    print(f"✅ Matchwire Short ready: {OUTPUT} ({TOTAL_DUR:.1f}s)")
+    print(f"🎬 Rendering Studio Broadcast Short (1080x1920 @ {FPS}fps)...")
+    total_dur = create_video(media, huds, cls["accent"], voiceover)
+    print(f"✅ Matchwire Short ready: {OUTPUT} ({total_dur:.1f}s)")
 
 
 if __name__ == "__main__":

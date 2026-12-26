@@ -304,6 +304,31 @@ STOP_WORDS = {
     "new", "latest", "football", "soccer", "news", "report", "update",
 }
 
+NON_ENGLISH_PHRASES = (
+    "fichajes",
+    "noticias",
+    "rumores",
+    "rechaza",
+    "felicita",
+    "estallar",
+    "burbuja",
+    "insistiría",
+    "sigue siendo",
+    "mejor liga",
+    "para el",
+    "sobre el",
+    "contra el",
+    "por su",
+    "del mundo",
+)
+
+
+def is_non_english(title: str) -> bool:
+    if any(ch in title for ch in ("¿", "¡")):
+        return True
+    lower = clean_text(title).lower()
+    return any(_contains_phrase(lower, p) for p in NON_ENGLISH_PHRASES)
+
 
 def clean_text(text: str) -> str:
     text = html.unescape(text or "")
@@ -365,6 +390,9 @@ def evaluate_main_football_news(
 
     if not title:
         return False, 0, "Empty title"
+
+    if is_non_english(title):
+        return False, 0, "Non-English article filtered"
 
     age = story_age_hours(story)
     if age is not None and age > max_age_hours:
