@@ -1104,7 +1104,7 @@ def create_beat_huds(article: dict) -> list[dict]:
             dc.line((56, bar_y1, 948, bar_y1), fill=(255, 255, 255, 32), width=1)
 
             dc.text((76, bar_y0 + 15), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
-            dc.text((258, bar_y0 + 16), f"FOOTBALL NEWS DESK   |   SOURCE: {source}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+            dc.text((258, bar_y0 + 16), f"{badge}   |   SOURCE: {source}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
             card_path = Path(f"matchwire_hud_{idx}_card.png")
             card.save(card_path)
@@ -1165,7 +1165,7 @@ def create_beat_huds(article: dict) -> list[dict]:
             # Clean editorial attribution line at panel bottom
             footer_y = card_bottom - 52
             dc.line((84, footer_y - 16, 912, footer_y - 16), fill=(255, 255, 255, 22), width=1)
-            dc.text((84, footer_y), f"MATCHWIRE  |  VERIFIED REPORT  |  {source}", font=load_font("condensed", 20), fill=(158, 172, 190, 255))
+            dc.text((84, footer_y), f"MATCHWIRE  |  {source}", font=load_font("condensed", 20), fill=(158, 172, 190, 255))
 
             card_path = Path(f"matchwire_hud_{idx}_card.png")
             card.save(card_path)
@@ -1594,7 +1594,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     d0.rectangle((48, bar_y0, 948, bar_y1), fill=(15, 22, 34, 240))
     d0.rectangle((48, bar_y0, 236, bar_y1), fill=(*accent, 255))
     d0.text((70, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
-    d0.text((258, bar_y0 + 17), "OFFICIAL MATCH CENTRE  |  STATS & RATINGS", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+    d0.text((258, bar_y0 + 17), f"FULL TIME  |  {league}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
     crd0_path = Path("matchwire_hud_0_card.png")
     crd0.save(crd0_path)
@@ -1652,7 +1652,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     d1.rectangle((48, bar_y0, 948, bar_y1), fill=(15, 22, 34, 240))
     d1.rectangle((48, bar_y0, 236, bar_y1), fill=(*accent, 255))
     d1.text((70, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
-    d1.text((258, bar_y0 + 17), f"BY THE NUMBERS  |  {league}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+    d1.text((258, bar_y0 + 17), f"MATCH STATS  |  {league}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
     crd1_path = Path("matchwire_hud_1_card.png")
     crd1.save(crd1_path)
@@ -1716,7 +1716,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     d2.rectangle((48, bar_y0, 948, bar_y1), fill=(15, 22, 34, 240))
     d2.rectangle((48, bar_y0, 236, bar_y1), fill=(*accent, 255))
     d2.text((70, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
-    d2.text((258, bar_y0 + 17), "MATCHWIRE PLAYER RATINGS", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+    d2.text((258, bar_y0 + 17), f"PLAYER RATINGS  |  {league}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
     crd2_path = Path("matchwire_hud_2_card.png")
     crd2.save(crd2_path)
@@ -1862,7 +1862,7 @@ def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_t
         sy += s_step
 
     # Footer bar (WhatsApp / IG Status & Share attribution)
-    d.text((54, 1280), "MATCHWIRE  •  FOOTBALL NEWS DESK", font=load_font("condensed", 22), fill=(150, 166, 184, 255))
+    d.text((54, 1280), "MATCHWIRE", font=load_font("black", 22), fill=(220, 228, 238, 255))
     ch_txt = "@matchwirenews"
     cb = d.textbbox((0, 0), ch_txt, font=load_font("bold", 24))
     d.text((W - 54 - (cb[2] - cb[0]), 1277), ch_txt, font=load_font("bold", 24), fill=(*accent, 255))

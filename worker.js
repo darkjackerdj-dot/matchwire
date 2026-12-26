@@ -397,18 +397,18 @@ function classifyArticleHeader(article) {
   const txt = `${article.title || ""} ${article.summary || ""}`.toLowerCase();
   if (article.rumour) return "🗣️ MATCHWIRE  •  TRANSFER RUMOUR";
   if (/\b(transfer|sign|signing|deal|bid|fee|contract|loan|release clause|agreed)\b/.test(txt)) {
-    return "🚨 MATCHWIRE  •  TRANSFER DESK";
+    return "🚨 MATCHWIRE  •  TRANSFER NEWS";
   }
   if (/\b(injury|injured|ruled out|surgery|fitness|return|miss)\b/.test(txt)) {
-    return "🏥 MATCHWIRE  •  SQUAD & INJURY";
+    return "🏥 MATCHWIRE  •  INJURY & SQUAD";
   }
   if (/\b(sack|sacked|manager|boss|coach|appointed|resign)\b/.test(txt)) {
-    return "📋 MATCHWIRE  •  MANAGER DESK";
+    return "📋 MATCHWIRE  •  MANAGER NEWS";
   }
   if (/\b(vs|beat|wins|win|draw|defeat|goals?|hat-trick|champions league|premier league|la liga)\b/.test(txt)) {
-    return "⚽ MATCHWIRE  •  BIG MATCH DESK";
+    return "⚽ MATCHWIRE  •  MATCH REPORT";
   }
-  return "🔥 MATCHWIRE  •  FOOTBALL DESK";
+  return "🔥 MATCHWIRE  •  FOOTBALL NEWS";
 }
 
 const STORY_BOILERPLATE = [

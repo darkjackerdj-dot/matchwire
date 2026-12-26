@@ -476,7 +476,7 @@ def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_
         d.text((px0 + 12, 1206), sn, font=_font(FONT_BOLD, 21), fill=(240, 245, 250, 255))
 
     # Footer
-    d.text((54, 1292), "MATCHWIRE  •  OFFICIAL MATCH CENTRE", font=_font(FONT_COND, 21), fill=(140, 156, 174, 255))
+    d.text((54, 1292), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
     cb = d.textbbox((0, 0), "@matchwirenews", font=_font(FONT_BOLD, 22))
     d.text((W - 54 - (cb[2] - cb[0]), 1290), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
 
