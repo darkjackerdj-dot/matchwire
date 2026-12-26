@@ -339,7 +339,12 @@ function extractImage(item) {
     }
   }
 
-  return found ? found.replace(/&amp;/g, "&").trim() : null;
+  return found
+    ? found
+        .replace(/&amp;/g, "&")
+        .replace(/\/ace\/standard\/\d+\//i, "/ace/standard/1024/")
+        .trim()
+    : null;
 }
 
 async function fetchFeed(source) {
@@ -1062,24 +1067,26 @@ async function processNews(env) {
       }
     }
 
-    // Send to active bot subscribers
-    for (const chatId of subscribers) {
-      try {
-        const result = await sendArticle(
-          env,
-          chatId,
-          article
-        );
+    // Send to active bot subscribers only as fallback when Actions isn't handling it
+    if (!handledByActions) {
+      for (const chatId of subscribers) {
+        try {
+          const result = await sendArticle(
+            env,
+            chatId,
+            article
+          );
 
-        if (!result.ok) {
+          if (!result.ok) {
+            console.log(
+              `Telegram send failed for ${chatId}: ${result.description}`
+            );
+          }
+        } catch (error) {
           console.log(
-            `Telegram send failed for ${chatId}: ${result.description}`
+            `Telegram error for ${chatId}: ${error}`
           );
         }
-      } catch (error) {
-        console.log(
-          `Telegram error for ${chatId}: ${error}`
-        );
       }
     }
 
@@ -1212,6 +1219,22 @@ async function handleStop(env, chatId) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    // Secure subscribers list for GitHub Actions card delivery
+    if (url.pathname === "/subscribers" && request.method === "GET") {
+      const token = request.headers.get("X-Matchwire-Queue-Token");
+      if (!token || token !== env.YOUTUBE_QUEUE_TOKEN) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      const subscribers = await getSubscribers(env);
+      return new Response(JSON.stringify({ ok: true, subscribers }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
 
     // Secure local YouTube queue API
     if (url.pathname === "/youtube-queue") {

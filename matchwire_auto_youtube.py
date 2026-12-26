@@ -52,6 +52,7 @@ METADATA_FILE = BASE_DIR / "matchwire_latest.json"
 MAX_STORIES_PER_RUN = 5
 
 QUEUE_URL = "https://matchwire.darkjackerdj.workers.dev/youtube-queue"
+SUBSCRIBERS_URL = "https://matchwire.darkjackerdj.workers.dev/subscribers"
 QUEUE_TOKEN_FILE = BASE_DIR / ".youtube_queue_token"
 QUEUE_STORY_FILE = BASE_DIR / "matchwire_queue_story.json"
 TOKEN_FILE = BASE_DIR / "youtube_token.json"
@@ -447,7 +448,9 @@ def process_finished_matches(max_per_run: int = 1) -> None:
             try:
                 card_path = render_match_telegram_card(match, MATCH_CARD_FILE)
                 sent_tg = send_match_to_telegram(match, card_path, bot_token, "@matchwirenews", youtube_url=youtube_url)
-                log(f"📲 Telegram 433 match card sent={sent_tg} (event={eid})")
+                log(f"📲 Telegram match card sent={sent_tg} (event={eid})")
+                for sub_id in fetch_bot_subscribers():
+                    send_match_to_telegram(match, card_path, bot_token, str(sub_id), youtube_url=youtube_url)
             except Exception as exc:
                 log(f"⚠️ Telegram match card send error: {exc}")
         else:
@@ -459,8 +462,27 @@ def process_finished_matches(max_per_run: int = 1) -> None:
             processed += 1
 
 
+def fetch_bot_subscribers() -> list:
+    """Fetch active @Matchwire_bot /start subscriber chat IDs from Cloudflare Worker KV."""
+    try:
+        req = urllib.request.Request(
+            SUBSCRIBERS_URL,
+            headers={
+                "X-Matchwire-Queue-Token": get_queue_token(),
+                "User-Agent": "MatchwireAutoYouTube/1.0",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data.get("subscribers", [])
+    except Exception as exc:
+        log(f"⚠️ Could not fetch bot subscribers: {exc}")
+        return []
+
+
 def send_news_to_telegram(story: dict, youtube_url: str | None = None, chat_id: str = "@matchwirenews") -> bool:
-    """Send 1080x1350 Status-Ready Matchwire News Card PNG + full story breakdown + YouTube link to Telegram."""
+    """Send 1080x1350 Status-Ready Matchwire News Card PNG + full story breakdown + YouTube link to channel & bot subscribers."""
     bot_token = _get_telegram_bot_token()
     if not bot_token or not TG_NEWS_CARD_FILE.exists():
         return False
@@ -503,7 +525,11 @@ def send_news_to_telegram(story: dict, youtube_url: str | None = None, chat_id: 
     lines.append(f"📡 <b>{html.escape(source)}</b>  •  🔗 <a href=\"{html.escape(link)}\">Read Full Story →</a>")
     lines.append("📲 @matchwirenews")
 
-    return send_telegram_photo(TG_NEWS_CARD_FILE, "\n".join(lines), bot_token, chat_id)
+    caption = "\n".join(lines)
+    ok_ch = send_telegram_photo(TG_NEWS_CARD_FILE, caption, bot_token, chat_id)
+    for sub_id in fetch_bot_subscribers():
+        send_telegram_photo(TG_NEWS_CARD_FILE, caption, bot_token, str(sub_id))
+    return ok_ch
 
 
 def main() -> None:
