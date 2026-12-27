@@ -1796,16 +1796,26 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     if standings:
         ty0, ty1 = 1040, 1370
         d1.rounded_rectangle((X0, ty0, X1, ty1), radius=18, fill=(10, 15, 24, 240), outline=(255, 255, 255, 40), width=1)
-        _draw_tracked_text(d1, (IX0, ty0 + 22), f"{league}  •  TOP 4", load_font("condensed", 23), (*accent, 255), tracking=2)
-        d1.text((796, ty0 + 24), "P", font=_font("condensed", 21) if False else load_font("condensed", 21), fill=(145, 160, 178, 255))
+        _draw_tracked_text(d1, (IX0, ty0 + 22), f"{league}  •  TABLE IMPACT", load_font("condensed", 23), (*accent, 255), tracking=2)
+        d1.text((796, ty0 + 24), "P", font=load_font("condensed", 21), fill=(145, 160, 178, 255))
         d1.text((898, ty0 + 24), "PTS", font=load_font("condensed", 21), fill=(145, 160, 178, 255))
         d1.line((IX0, ty0 + 62, IX1, ty0 + 62), fill=(255, 255, 255, 24), width=1)
 
         ry = ty0 + 78
         for idx_s, srow in enumerate(standings):
+            prev_rank = standings[idx_s - 1]["rank"] if idx_s > 0 else srow["rank"]
+            has_gap = idx_s > 0 and (srow["rank"] - prev_rank > 1)
             if idx_s > 0:
-                d1.line((IX0, ry - 8, IX1, ry - 8), fill=(255, 255, 255, 18), width=1)
-            d1.text((IX0, ry + 8), str(srow["rank"]), font=load_font("black", 26), fill=(*accent, 255) if idx_s == 0 else (182, 196, 212, 255))
+                d1.line((IX0, ry - 8, IX1, ry - 8), fill=(56, 189, 248, 95) if has_gap else (255, 255, 255, 18), width=2 if has_gap else 1)
+
+            is_mt = bool(srow.get("is_match_team"))
+            if is_mt:
+                d1.rounded_rectangle((IX0 - 12, ry - 2, IX1 + 12, ry + 50), radius=10, fill=(22, 42, 66, 235), outline=(59, 130, 246, 130), width=1)
+
+            mv = int(srow.get("move") or 0)
+            rk_col = (16, 185, 129, 255) if (is_mt and mv > 0) else ((248, 113, 113, 255) if (is_mt and mv < 0) else ((248, 250, 252, 255) if is_mt else (178, 192, 210, 255)))
+            d1.text((IX0, ry + 8), str(srow["rank"]), font=load_font("black", 26), fill=rk_col)
+
             tc = download_crest(srow.get("logo") or "", Path(f"matchwire_yt_tbl_crest_{idx_s}.png"))
             if tc and tc.exists():
                 try:
@@ -1814,7 +1824,19 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
                     d1 = ImageDraw.Draw(crd1)
                 except Exception:
                     pass
-            d1.text((204, ry + 8), str(srow["name"])[:22], font=load_font("bold", 26), fill=(244, 247, 251, 255))
+            d1.text((204, ry + 8), str(srow["name"])[:19], font=load_font("black" if is_mt else "bold", 26), fill=(250, 252, 255, 255) if is_mt else (222, 230, 242, 255))
+
+            mx = 682
+            my = ry + 24
+            if mv > 0:
+                d1.polygon([(mx, my + 6), (mx + 14, my + 6), (mx + 7, my - 7)], fill=(16, 185, 129, 255))
+                d1.text((mx + 19, ry + 10), f"+{mv}", font=load_font("black", 21), fill=(16, 185, 129, 255))
+            elif mv < 0:
+                d1.polygon([(mx, my - 7), (mx + 14, my - 7), (mx + 7, my + 6)], fill=(239, 68, 68, 255))
+                d1.text((mx + 19, ry + 10), f"{mv}", font=load_font("black", 21), fill=(239, 68, 68, 255))
+            elif is_mt:
+                d1.rectangle((mx + 2, my - 2, mx + 16, my + 2), fill=(148, 163, 184, 220))
+
             d1.text((794, ry + 8), str(srow["played"]), font=load_font("medium", 25), fill=(182, 196, 212, 255))
             d1.text((902, ry + 8), str(srow["points"]), font=load_font("black", 27), fill=(246, 248, 251, 255))
             ry += 62

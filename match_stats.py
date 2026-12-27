@@ -377,31 +377,115 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
         "motm": motm,
         "underrated": underrated,
         "top_ratings": all_rated[:4],
-        "standings_top4": fetch_league_top4(league_slug) if status_state == "post" else [],
+        "standings_top4": (
+            fetch_league_top4(
+                league_slug,
+                home_id=home_info["id"],
+                away_id=away_info["id"],
+                home_score=home_info["score"],
+                away_score=away_info["score"],
+            )
+            if status_state == "post"
+            else []
+        ),
     }
 
 
-def fetch_league_top4(league_slug: str) -> list[dict]:
-    """Fetch current Top 4 standings rows (`rank, name, abbr, played, points, logo`) for league matches."""
+def fetch_league_top4(
+    league_slug: str,
+    home_id: str | None = None,
+    away_id: str | None = None,
+    home_score: int = 0,
+    away_score: int = 0,
+) -> list[dict]:
+    """Fetch league standings around the match teams with rank movement (+/- positions)."""
     if any(x in league_slug for x in ("champions", "europa", "cup", "fa", "pokal", "coppa", "coupe", "copa", "world", "euro", "afcon", "nations")):
         return []
     try:
         st = _get_json(f"https://site.api.espn.com/apis/v2/sports/soccer/{league_slug}/standings")
         entries = ((st.get("children") or [{}])[0].get("standings") or {}).get("entries", [])
-        top4 = []
-        for idx, e in enumerate(entries[:4], start=1):
+        if not entries:
+            return []
+
+        rows: list[dict] = []
+        for idx, e in enumerate(entries, start=1):
             t = e.get("team") or {}
-            smap = {s.get("name"): s.get("displayValue") for s in e.get("stats", [])}
+            smap_disp = {s.get("name"): s.get("displayValue") for s in e.get("stats", [])}
+            smap_val = {s.get("name"): s.get("value") for s in e.get("stats", []) if s.get("value") is not None}
             tid = str(t.get("id") or "")
-            top4.append({
-                "rank": idx,
+            rank = int(smap_val.get("rank") or idx) or idx
+            pts = int(smap_val.get("points") or 0)
+            gd = int(smap_val.get("pointDifferential") or 0)
+            gf = int(smap_val.get("pointsFor") or 0)
+            rc = int(smap_val.get("rankChange") or 0)
+            rows.append({
+                "id": tid,
+                "rank": rank,
                 "name": t.get("shortDisplayName") or t.get("displayName") or "",
                 "abbr": (t.get("abbreviation") or "")[:4],
-                "played": str(smap.get("gamesPlayed") or "0"),
-                "points": str(smap.get("points") or "0"),
+                "played": str(smap_disp.get("gamesPlayed") or "0"),
+                "points": str(pts),
+                "pts_num": pts,
+                "gd_num": gd,
+                "gf_num": gf,
+                "espn_rc": rc,
                 "logo": ((t.get("logos") or [{}])[0].get("href")) or (espn_crest_url(tid) if tid else ""),
             })
-        return top4
+
+        rows.sort(key=lambda r: r["rank"])
+
+        # Compute pre-match rank -> post-match rank movement caused by this match
+        pre_rank_map: dict[str, int] = {}
+        hid = str(home_id or "")
+        aid = str(away_id or "")
+        if hid and aid:
+            h_pts = 3 if home_score > away_score else (1 if home_score == away_score else 0)
+            a_pts = 3 if away_score > home_score else (1 if home_score == away_score else 0)
+            pre = []
+            for r in rows:
+                c = dict(r)
+                if c["id"] == hid:
+                    c["pts_num"] = max(0, c["pts_num"] - h_pts)
+                    c["gd_num"] -= (home_score - away_score)
+                    c["gf_num"] = max(0, c["gf_num"] - home_score)
+                elif c["id"] == aid:
+                    c["pts_num"] = max(0, c["pts_num"] - a_pts)
+                    c["gd_num"] -= (away_score - home_score)
+                    c["gf_num"] = max(0, c["gf_num"] - away_score)
+                pre.append(c)
+            pre_sorted = sorted(pre, key=lambda x: (-x["pts_num"], -x["gd_num"], -x["gf_num"]))
+            pre_rank_map = {x["id"]: i for i, x in enumerate(pre_sorted, start=1)}
+
+        for r in rows:
+            r["is_match_team"] = bool(r["id"] and r["id"] in (hid, aid))
+            if r["espn_rc"] != 0:
+                r["move"] = r["espn_rc"]
+            elif r["id"] in pre_rank_map:
+                r["move"] = pre_rank_map[r["id"]] - r["rank"]
+            else:
+                r["move"] = 0
+
+        # Select 4 informative rows showcasing the played teams & their exact table zone
+        match_indices = [i for i, r in enumerate(rows) if r["is_match_team"]]
+        if len(match_indices) == 2 and len(rows) > 4:
+            lo, hi = min(match_indices), max(match_indices)
+            if hi - lo <= 3:
+                start = max(0, min(lo - (4 - (hi - lo + 1)) // 2, len(rows) - 4))
+                selected = rows[start : start + 4]
+            else:
+                picks = {lo}
+                picks.add(lo - 1 if lo > 0 else lo + 1)
+                picks.add(hi)
+                picks.add(hi + 1 if hi + 1 < len(rows) else hi - 1)
+                selected = [rows[i] for i in sorted(picks)[:4]]
+        elif len(match_indices) == 1 and len(rows) > 4:
+            m_i = match_indices[0]
+            start = max(0, min(m_i - 1, len(rows) - 4))
+            selected = rows[start : start + 4]
+        else:
+            selected = rows[:4]
+
+        return selected
     except Exception:
         return []
 
@@ -860,22 +944,45 @@ def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_
 
         tb_x0 = tp_x1 + 16
         d.rounded_rectangle((tb_x0, bt_y0, X1, bt_y1), radius=16, fill=(12, 18, 29, 238), outline=(255, 255, 255, 34), width=1)
-        d.text((tb_x0 + 24, bt_y0 + 14), f"{match['league']}  •  TOP 4", font=_font(FONT_COND, 18), fill=(16, 185, 129, 255))
-        d.text((X1 - 134, bt_y0 + 14), "P", font=_font(FONT_COND, 17), fill=(140, 156, 175, 255))
-        d.text((X1 - 68, bt_y0 + 14), "PTS", font=_font(FONT_COND, 17), fill=(140, 156, 175, 255))
+        d.text((tb_x0 + 22, bt_y0 + 14), f"{match['league']}  •  TABLE IMPACT", font=_font(FONT_COND, 18), fill=(16, 185, 129, 255))
+        d.text((X1 - 122, bt_y0 + 14), "P", font=_font(FONT_COND, 17), fill=(140, 156, 175, 255))
+        d.text((X1 - 66, bt_y0 + 14), "PTS", font=_font(FONT_COND, 17), fill=(140, 156, 175, 255))
 
         ry = bt_y0 + 48
         for idx_s, srow in enumerate(standings):
+            prev_rank = standings[idx_s - 1]["rank"] if idx_s > 0 else srow["rank"]
+            has_gap = idx_s > 0 and (srow["rank"] - prev_rank > 1)
             if idx_s > 0:
-                d.line((tb_x0 + 22, ry - 4, X1 - 22, ry - 4), fill=(255, 255, 255, 18), width=1)
-            d.text((tb_x0 + 24, ry + 6), str(srow["rank"]), font=_font(FONT_BLACK, 19), fill=(16, 185, 129, 255) if idx_s == 0 else (180, 194, 210, 255))
+                line_col = (56, 189, 248, 85) if has_gap else (255, 255, 255, 18)
+                d.line((tb_x0 + 18, ry - 4, X1 - 18, ry - 4), fill=line_col, width=2 if has_gap else 1)
+
+            is_mt = bool(srow.get("is_match_team"))
+            if is_mt:
+                d.rounded_rectangle((tb_x0 + 12, ry - 1, X1 - 12, ry + 35), radius=8, fill=(22, 42, 66, 235), outline=(59, 130, 246, 125), width=1)
+
+            rk_col = (16, 185, 129, 255) if (is_mt and srow.get("move", 0) > 0) else ((248, 113, 113, 255) if (is_mt and srow.get("move", 0) < 0) else ((246, 248, 251, 255) if is_mt else (175, 190, 208, 255)))
+            d.text((tb_x0 + 22, ry + 6), str(srow["rank"]), font=_font(FONT_BLACK, 19), fill=rk_col)
+
             tc = download_crest(srow.get("logo") or "", Path(f"matchwire_tbl_crest_{idx_s}.png"))
             if tc and tc.exists():
                 img = _paste_bright_crest(img, tc, tb_x0 + 68, ry + 16, 24)
                 d = ImageDraw.Draw(img)
-            d.text((tb_x0 + 94, ry + 6), srow["name"][:18], font=_font(FONT_BOLD, 19), fill=(244, 247, 251, 255))
-            d.text((X1 - 136, ry + 6), str(srow["played"]), font=_font(FONT_MED, 19), fill=(180, 194, 210, 255))
-            d.text((X1 - 68, ry + 6), str(srow["points"]), font=_font(FONT_BLACK, 20), fill=(246, 248, 251, 255))
+            d.text((tb_x0 + 92, ry + 6), srow["name"][:14], font=_font(FONT_BLACK if is_mt else FONT_BOLD, 18), fill=(250, 252, 255, 255) if is_mt else (218, 226, 238, 255))
+
+            mv = int(srow.get("move") or 0)
+            mx = X1 - 180
+            my = ry + 16
+            if mv > 0:
+                d.polygon([(mx, my + 4), (mx + 10, my + 4), (mx + 5, my - 5)], fill=(16, 185, 129, 255))
+                d.text((mx + 13, ry + 7), f"+{mv}", font=_font(FONT_BLACK, 15), fill=(16, 185, 129, 255))
+            elif mv < 0:
+                d.polygon([(mx, my - 4), (mx + 10, my - 4), (mx + 5, my + 5)], fill=(239, 68, 68, 255))
+                d.text((mx + 13, ry + 7), f"{mv}", font=_font(FONT_BLACK, 15), fill=(239, 68, 68, 255))
+            elif is_mt:
+                d.rectangle((mx + 2, my - 1, mx + 12, my + 2), fill=(148, 163, 184, 220))
+
+            d.text((X1 - 124, ry + 6), str(srow["played"]), font=_font(FONT_MED, 18), fill=(180, 194, 210, 255))
+            d.text((X1 - 66, ry + 6), str(srow["points"]), font=_font(FONT_BLACK, 19), fill=(246, 248, 251, 255))
             ry += 41
     else:
         d.rounded_rectangle((X0, bt_y0, X1, bt_y1), radius=16, fill=(12, 18, 29, 238), outline=(255, 255, 255, 34), width=1)
@@ -978,6 +1085,15 @@ def send_match_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id
         lines.append(f"🏆 <b>MOTM:</b> {motm['name']} ({motm['team_abbr']}) — <b>★ {motm['rating']:.1f}</b> <i>({motm['highlights']})</i>")
     if und:
         lines.append(f"💎 <b>Underrated Star:</b> {und['name']} ({und['team_abbr']}) — <b>★ {und['rating']:.1f}</b> <i>({und['highlights']})</i>")
+
+    table_teams = [s for s in (match.get("standings_top4") or []) if s.get("is_match_team")]
+    if table_teams:
+        imp_parts = []
+        for s in table_teams:
+            mv = int(s.get("move") or 0)
+            arrow = f"▲+{mv}" if mv > 0 else (f"▼{mv}" if mv < 0 else "=")
+            imp_parts.append(f"{s['name']} #{s['rank']} ({arrow}, {s['points']} pts)")
+        lines.append(f"📈 <b>Table Impact:</b> {'  •  '.join(imp_parts)}")
 
     if youtube_url:
         lines.append("")
