@@ -1977,8 +1977,8 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
 
 
 def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_tg_news.png")) -> Path:
-    """Render a compact 1440x1080 (4:3) Side-by-Side Matchwire Broadcast News Card PNG for Telegram."""
-    W, H = 1440, 1080  # Crisp 4:3 Telegram broadcast aspect
+    """Render a crisp 1152x1536 (3:4) Matchwire Broadcast News Card PNG for Telegram."""
+    W, H = 1152, 1536  # Exact 3:4 portrait poster
     cls = enriched["classification"]
     accent = cls["accent"]
     badge = cls["badge"]
@@ -1994,121 +1994,113 @@ def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_t
         src_img = Image.open(_build_stadium_fallback(accent)).convert("RGB")
 
     canvas = Image.new("RGBA", (W, H), (7, 11, 17, 255))
-    # Left hero showcase panel (0..660, 0..1080): preserves natural portrait/action framing without chopping heads
-    split_w = 660
-    hero = ImageOps.fit(src_img, (split_w, H), method=Image.Resampling.LANCZOS, centering=(0.5, 0.16)).convert("RGBA")
+    # Top hero visual stage (1152x790 -> ~1.45:1 framing prevents face/forehead crop)
+    hero_h = 790
+    hero = ImageOps.fit(src_img, (W, hero_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.14)).convert("RGBA")
     canvas.alpha_composite(hero, (0, 0))
 
-    # Top scrim + horizontal right-edge melt + bottom scrim
+    # Top masthead scrim + velvety bottom fade into obsidian
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     do = ImageDraw.Draw(overlay)
-    for y in range(0, 140):
-        a = int(175 * (1 - y / 140) ** 1.3)
+    for y in range(0, 150):
+        a = int(175 * (1 - y / 150) ** 1.3)
         do.line((0, y, W, y), fill=(7, 11, 17, a))
-    for y in range(H - 130, H):
-        ratio = (y - (H - 130)) / 130.0
-        do.line((0, y, split_w, y), fill=(7, 11, 17, int(235 * (ratio ** 1.3))))
-    for x in range(440, split_w + 1):
-        ratio = (x - 440) / float(split_w - 440)
-        do.line((x, 0, x, H), fill=(7, 11, 17, int(255 * (ratio ** 1.25))))
-    do.rectangle((split_w, 0, W, H), fill=(7, 11, 17, 255))
+    for y in range(380, hero_h + 15):
+        ratio = (y - 380) / float(hero_h + 15 - 380)
+        a = int(255 * (ratio ** 1.42))
+        do.line((0, y, W, y), fill=(7, 11, 17, a))
+    do.rectangle((0, hero_h + 15, W, H), fill=(7, 11, 17, 255))
     canvas = Image.alpha_composite(canvas, overlay)
 
     story_assets = enriched.get("_story_assets") or {}
 
-    # Top-right circular inset portrait (e.g. Manager / 2nd player) anchored cleanly inside photo edge
+    # Top-right circular inset portrait (e.g. Manager / 2nd key person)
     inset_p = story_assets.get("inset_portrait_path")
     if inset_p and Path(inset_p).exists():
         try:
             in_im = ImageOps.fit(
                 Image.open(inset_p).convert("RGB"),
-                (164, 164),
+                (184, 184),
                 method=Image.Resampling.LANCZOS,
                 centering=(0.5, 0.16),
             ).convert("RGBA")
-            mask = Image.new("L", (164, 164), 0)
-            ImageDraw.Draw(mask).ellipse((0, 0, 164, 164), fill=255)
-            ix, iy = 446, 112
+            mask = Image.new("L", (184, 184), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, 184, 184), fill=255)
+            ix, iy = W - 242, 122
             sdw = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            ImageDraw.Draw(sdw).ellipse((ix - 6, iy - 4, ix + 170, iy + 172), fill=(0, 0, 0, 150))
+            ImageDraw.Draw(sdw).ellipse((ix - 6, iy - 4, ix + 190, iy + 192), fill=(0, 0, 0, 150))
             sdw = sdw.filter(ImageFilter.GaussianBlur(8))
             canvas = Image.alpha_composite(canvas, sdw)
             canvas.paste(in_im, (ix, iy), mask)
-            ImageDraw.Draw(canvas).ellipse((ix - 3, iy - 3, ix + 167, iy + 167), outline=(246, 248, 251, 240), width=4)
+            ImageDraw.Draw(canvas).ellipse((ix - 3, iy - 3, ix + 187, iy + 187), outline=(246, 248, 251, 240), width=4)
         except Exception:
             pass
 
-    # Optional club crest medallion anchored cleanly on bottom-right of left visual panel
+    # Optional club crest medallion integrated below top-right inset
     crest_path = story_assets.get("crest_path")
     club_name = story_assets.get("club_name") or ""
     if crest_path and Path(crest_path).exists():
         try:
             crest_img = Image.open(crest_path).convert("RGBA")
-            _paste_crest_medallion(canvas, crest_img, x=480, y=826, box_size=126, accent=accent, club_label=club_name)
+            _paste_crest_medallion(canvas, crest_img, x=W - 186, y=545, box_size=128, accent=accent, club_label=club_name)
         except Exception:
             pass
 
     d = ImageDraw.Draw(canvas)
-    d.rectangle((0, 0, W, 5), fill=(*accent, 255))
+    d.rectangle((0, 0, W, 6), fill=(*accent, 255))
 
-    # Top Masthead across full 4:3 width
-    d.rectangle((48, 40, 62, 54), fill=(220, 38, 38, 255))
-    _draw_tracked_text(d, (76, 32), "MATCHWIRE", load_font("black", 25), (246, 248, 251, 255), tracking=4)
+    # Top Masthead
+    d.rectangle((54, 46, 68, 60), fill=(220, 38, 38, 255))
+    _draw_tracked_text(d, (84, 38), "MATCHWIRE", load_font("black", 26), (246, 248, 251, 255), tracking=4)
 
     tag_f = load_font("condensed", 22)
     pill_txt = badge.upper()
     tb = d.textbbox((0, 0), pill_txt, font=tag_f)
     tw = tb[2] - tb[0]
-    d.rounded_rectangle((W - 48 - tw - 32, 28, W - 48, 68), radius=7, fill=(12, 18, 29, 235), outline=(255, 255, 255, 48), width=1)
-    d.text((W - 48 - tw - 16, 36), pill_txt, font=tag_f, fill=(215, 224, 236, 255))
-
-    # ==========================================================
-    # RIGHT EDITORIAL COLUMN (x=668..1392, w=724)
-    # ==========================================================
-    rx0, rx1 = 668, W - 48
-    rw = rx1 - rx0
+    d.rounded_rectangle((W - 54 - tw - 32, 34, W - 54, 74), radius=7, fill=(10, 15, 24, 215), outline=(255, 255, 255, 45), width=1)
+    d.text((W - 54 - tw - 16, 42), pill_txt, font=tag_f, fill=(210, 220, 232, 255))
 
     # High-contrast Accent Kicker Pill
     pill_fill = (250, 204, 21, 255) if badge.upper() in ("BREAKING", "TRANSFER", "OFFICIAL", "INJURY") else (*accent, 255)
     kick_txt = "BREAKING NEWS" if badge.upper() == "BREAKING" else f"{badge.upper()}  •  FOOTBALL NEWS"
-    kf = load_font("condensed", 23)
+    kf = load_font("condensed", 24)
     kb = d.textbbox((0, 0), kick_txt, font=kf)
-    d.rounded_rectangle((rx0, 128, rx0 + (kb[2] - kb[0]) + 32, 170), radius=7, fill=pill_fill)
-    d.text((rx0 + 16, 136), kick_txt, font=kf, fill=(10, 14, 20, 255))
+    d.rounded_rectangle((54, 658, 54 + (kb[2] - kb[0]) + 32, 700), radius=7, fill=pill_fill)
+    d.text((70, 666), kick_txt, font=kf, fill=(10, 14, 20, 255))
 
-    # Bold Uppercase Condensed/Black Headline (max 4 lines)
-    h_font, h_lines, h_step = _fit_text_block(d, title.upper(), "black", (52, 46, 40, 35), rw, 4)
-    hy = 198
+    # Bold Uppercase Condensed/Black Headline
+    h_font, h_lines, h_step = _fit_text_block(d, title.upper(), "black", (54, 48, 42, 36), W - 108, 3)
+    hy = 724
     for line in h_lines:
-        d.text((rx0, hy), line, font=h_font, fill=(246, 248, 251, 255))
+        d.text((54, hy), line, font=h_font, fill=(246, 248, 251, 255))
         hy += h_step
 
-    # Story breakdown glass box cleanly beneath headline
+    # Story breakdown glass box
     bullets = enriched.get("bullets") or []
     summary_text = " ".join(bullets[:2]).strip() if bullets else clean_text(enriched.get("summary", ""))
     if not summary_text or summary_text.lower() == title.lower():
         paragraphs = enriched.get("paragraphs") or []
         summary_text = paragraphs[0] if paragraphs else "Latest verified update from Matchwire."
-    if len(summary_text) > 300:
-        summary_text = summary_text[:297].rsplit(" ", 1)[0] + "..."
+    if len(summary_text) > 290:
+        summary_text = summary_text[:287].rsplit(" ", 1)[0] + "..."
 
-    box_top = max(430, hy + 28)
-    box_bottom = 980
-    d.rounded_rectangle((rx0, box_top, rx1, box_bottom), radius=16, fill=(13, 20, 32, 245), outline=(255, 255, 255, 38), width=1)
-    d.rectangle((rx0, box_top + 14, rx0 + 5, box_bottom - 14), fill=(*accent, 255))
+    box_top = max(926, hy + 28)
+    box_bottom = 1424
+    d.rounded_rectangle((54, box_top, W - 54, box_bottom), radius=16, fill=(13, 20, 32, 245), outline=(255, 255, 255, 38), width=1)
+    d.rectangle((54, box_top + 14, 59, box_bottom - 14), fill=(*accent, 255))
 
-    _draw_tracked_text(d, (rx0 + 28, box_top + 26), "THE STORY", load_font("condensed", 21), (*accent, 255), tracking=2)
-    s_font, s_lines, s_step = _fit_text_block(d, summary_text, "medium", (31, 28, 25, 23), rw - 56, 7)
-    sy = box_top + 68
+    _draw_tracked_text(d, (84, box_top + 26), "THE STORY", load_font("condensed", 22), (*accent, 255), tracking=2)
+    s_font, s_lines, s_step = _fit_text_block(d, summary_text, "medium", (33, 30, 27, 24), W - 168, 6)
+    sy = box_top + 70
     for sline in s_lines:
-        d.text((rx0 + 28, sy), sline, font=s_font, fill=(226, 234, 244, 255))
+        d.text((84, sy), sline, font=s_font, fill=(224, 232, 242, 255))
         sy += s_step
 
     # Bottom Footer
-    d.text((48, 1024), "MATCHWIRE", font=load_font("black", 22), fill=(220, 228, 238, 255))
+    d.text((54, 1468), "MATCHWIRE", font=load_font("black", 24), fill=(220, 228, 238, 255))
     ch_txt = "@matchwirenews"
-    cb = d.textbbox((0, 0), ch_txt, font=load_font("bold", 23))
-    d.text((W - 48 - (cb[2] - cb[0]), 1022), ch_txt, font=load_font("bold", 23), fill=(*accent, 255))
+    cb = d.textbbox((0, 0), ch_txt, font=load_font("bold", 25))
+    d.text((W - 54 - (cb[2] - cb[0]), 1466), ch_txt, font=load_font("bold", 25), fill=(*accent, 255))
 
     canvas.convert("RGB").save(out_path, "PNG")
     return out_path
