@@ -1560,8 +1560,10 @@ def _motm_headline(motm: dict) -> str:
 
 
 def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], list[dict], tuple[int, int, int]]:
-    """Build dead-center (CX=540) 433 + SofaScore style 4-beat match recap Shorts package."""
-    accent = (16, 185, 129)
+    """Build dead-center (CX=540) 433 + SofaScore style 4-beat match recap (Full-Time or Half-Time) Shorts package."""
+    is_ht = bool(match.get("is_halftime") or match.get("status_state") == "in")
+    stage_label = "HALF TIME" if is_ht else "FULL TIME"
+    accent = (245, 158, 11) if is_ht else (16, 185, 129)
     CX = WIDTH // 2  # 540
     X0, X1 = 58, 1022  # Symmetrical 58px side margins -> exact center 540
     IX0, IX1 = 96, 964  # Safe interior text bounds
@@ -1576,7 +1578,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     motm = match.get("motm") or {}
     underrated = match.get("underrated") or {}
     top_ratings = match.get("top_ratings") or []
-    standings = (match.get("standings_top4") or [])[:4]
+    standings = [] if is_ht else (match.get("standings_top4") or [])[:4]
 
     motm_img_path = None
     if motm.get("name"):
@@ -1596,7 +1598,14 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
         )
 
     # 1. Spoken script beats
-    if home["score"] > away["score"]:
+    if is_ht:
+        if home["score"] > away["score"]:
+            res_line = f"Half time in the {match.get('league', 'league')}! {home['short']} lead {away['short']} {home['score']} to {away['score']} at the break."
+        elif away["score"] > home["score"]:
+            res_line = f"Half time in the {match.get('league', 'league')}! {away['short']} lead {home['short']} {away['score']} to {home['score']} at the break."
+        else:
+            res_line = f"Half time in the {match.get('league', 'league')}! {home['short']} and {away['short']} are level at {home['score']} apiece at the break."
+    elif home["score"] > away["score"]:
         res_line = f"Full time in the {match.get('league', 'league')}! {home['short']} defeat {away['short']} {home['score']} to {away['score']}."
     elif away["score"] > home["score"]:
         res_line = f"Full time in the {match.get('league', 'league')}! {away['short']} beat {home['short']} {away['score']} to {home['score']}."
@@ -1608,7 +1617,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
         if "Possession" in row["label"]:
             dom = home["short"] if row["h_num"] >= row["a_num"] else away["short"]
             pct = row["home"] if row["h_num"] >= row["a_num"] else row["away"]
-            stat_speech_parts.append(f"{dom} dominated with {pct} possession")
+            stat_speech_parts.append(f"{dom} dominated {'the first half ' if is_ht else ''}with {pct} possession")
         elif "Total Shots" in row["label"]:
             stat_speech_parts.append(f"firing {row['home']} shots versus {row['away']}")
         elif "Shots on Target" in row["label"]:
@@ -1616,16 +1625,26 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     stats_speech = (". ".join(stat_speech_parts) + ".") if stat_speech_parts else f"{home['short']} versus {away['short']} delivered an intense tactical battle."
 
     if motm and underrated:
-        stars_speech = (
-            f"{motm['name']} wins Man of the Match with a {motm['rating']:.1f} rating, "
-            f"while {underrated['name']} is our Underrated Star at {underrated['rating']:.1f}."
-        )
+        if is_ht:
+            stars_speech = (
+                f"Leading the first half so far is {motm['name']} with a {motm['rating']:.1f} rating, "
+                f"while {underrated['name']} is shining at {underrated['rating']:.1f}."
+            )
+        else:
+            stars_speech = (
+                f"{motm['name']} wins Man of the Match with a {motm['rating']:.1f} rating, "
+                f"while {underrated['name']} is our Underrated Star at {underrated['rating']:.1f}."
+            )
     elif motm:
-        stars_speech = f"{motm['name']} takes Man of the Match with an impressive {motm['rating']:.1f} rating."
+        stars_speech = f"{motm['name']} leads the match so far with a {motm['rating']:.1f} rating." if is_ht else f"{motm['name']} takes Man of the Match with an impressive {motm['rating']:.1f} rating."
     else:
-        stars_speech = f"Key performances decided the clash between {home['short']} and {away['short']}."
+        stars_speech = f"Key performances shaped the {'first half' if is_ht else 'clash'} between {home['short']} and {away['short']}."
 
-    outro_speech = f"Who was your Man of the Match? Drop your ratings below and follow Matchwire!"
+    outro_speech = (
+        "How will the second half play out? Drop your predictions below and follow Matchwire!"
+        if is_ht
+        else "Who was your Man of the Match? Drop your ratings below and follow Matchwire!"
+    )
     beats = [
         {"kind": "hook", "speech": _clean_for_speech(res_line)},
         {"kind": "story", "speech": _clean_for_speech(stats_speech)},
@@ -1639,7 +1658,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
         bg = Image.new("RGB", (540, 960), (7, 11, 17))
         glow = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
         gd = ImageDraw.Draw(glow)
-        gd.ellipse((-80, 70 + i * 35, 340, 480 + i * 35), fill=(16, 185, 129, 44))
+        gd.ellipse((-80, 70 + i * 35, 340, 480 + i * 35), fill=(*accent, 44))
         gd.ellipse((220, 290 - i * 25, 620, 680 - i * 25), fill=(37, 99, 235, 38))
         glow = glow.filter(ImageFilter.GaussianBlur(55))
         bg = Image.alpha_composite(bg.convert("RGBA"), glow).convert("RGB")
@@ -1651,7 +1670,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
 
     # --- BEAT 0: 433 SCOREBOARD HERO + SPACIOUS GOALS & ASSISTS ---
     frm0 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    _draw_masthead(ImageDraw.Draw(frm0), f"{league} • FULL TIME", accent)
+    _draw_masthead(ImageDraw.Draw(frm0), f"{league} • {stage_label}", accent)
     frm0_path = Path("matchwire_hud_0_frame.png")
     frm0.save(frm0_path)
 
@@ -1678,7 +1697,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     d0.rectangle((X0, sb_y0, X1, sb_y0 + 5), fill=(*accent, 255))
 
     pill_f = load_font("condensed", 23)
-    _draw_tracked_text(d0, (IX0, sb_y0 + 22), f"FULL TIME  •  {league}", pill_f, (*accent, 255), tracking=2)
+    _draw_tracked_text(d0, (IX0, sb_y0 + 22), f"{stage_label}  •  {league}", pill_f, (*accent, 255), tracking=2)
     if match.get("venue"):
         vf = load_font("medium", 20)
         vtxt = str(match["venue"])[:34]
@@ -1704,7 +1723,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     # Dedicated Spacious GOALS & ASSISTS Panel (58..1022, y=746..1370)
     gy0, gy1 = 746, 1370
     d0.rounded_rectangle((X0, gy0, X1, gy1), radius=20, fill=(10, 15, 24, 238), outline=(255, 255, 255, 40), width=1)
-    _draw_tracked_text(d0, (IX0, gy0 + 26), "GOALS & ASSISTS", load_font("condensed", 25), (*accent, 255), tracking=2)
+    _draw_tracked_text(d0, (IX0, gy0 + 26), "FIRST HALF GOALS" if is_ht else "GOALS & ASSISTS", load_font("condensed", 25), (*accent, 255), tracking=2)
     d0.line((IX0, gy0 + 68, IX1, gy0 + 68), fill=(255, 255, 255, 26), width=1)
     d0.line((CX, gy0 + 82, CX, gy1 - 24), fill=(255, 255, 255, 24), width=1)
 
@@ -1742,7 +1761,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     d0.rectangle((X0, bar_y0, X1, bar_y1), fill=(15, 22, 34, 242))
     d0.rectangle((X0, bar_y0, X0 + 188, bar_y1), fill=(*accent, 255))
     d0.text((X0 + 22, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
-    d0.text((X0 + 210, bar_y0 + 17), f"FULL TIME  |  {league}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+    d0.text((X0 + 210, bar_y0 + 17), f"{stage_label}  |  {league}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
     crd0_path = Path("matchwire_hud_0_card.png")
     crd0.save(crd0_path)
@@ -1769,7 +1788,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
 
     stats_bottom = 1018 if standings else 1370
     d1.rounded_rectangle((X0, 374, X1, stats_bottom), radius=18, fill=(10, 15, 24, 238), outline=(255, 255, 255, 40), width=1)
-    _draw_tracked_text(d1, (IX0, 408), "TEAM MATCH STATISTICS", load_font("condensed", 24), (*accent, 255), tracking=2)
+    _draw_tracked_text(d1, (IX0, 408), "HALF TIME STATS" if is_ht else "TEAM MATCH STATISTICS", load_font("condensed", 24), (*accent, 255), tracking=2)
     d1.line((IX0, 452, IX1, 452), fill=(255, 255, 255, 24), width=1)
 
     sf_num = load_font("black", 32 if standings else 35)
@@ -1868,7 +1887,7 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     crd2 = _paste_hero_portrait_yt(crd2, motm_img_path, cx=815, top_y=252, max_h=418, wide_w=360)
     d2 = ImageDraw.Draw(crd2)
 
-    _draw_tracked_text(d2, (IX0, 246), "MAN OF THE MATCH", load_font("condensed", 22), (96, 165, 250, 255), tracking=2)
+    _draw_tracked_text(d2, (IX0, 246), "FIRST-HALF STANDOUT" if is_ht else "MAN OF THE MATCH", load_font("condensed", 22), (96, 165, 250, 255), tracking=2)
     if motm:
         headline_str = _motm_headline(motm)
         d2.text((IX0, 282), headline_str, font=load_font("black", 46), fill=(248, 250, 252, 255))
@@ -1975,7 +1994,8 @@ def _build_match_recap_package(match: dict) -> tuple[list[dict], list[dict], lis
     kw = sum((d3.textbbox((0, 0), c, font=k_font)[2] - d3.textbbox((0, 0), c, font=k_font)[0]) + 4 for c in k_txt) - 4
     _draw_tracked_text(d3, (center_x - kw // 2, outro_top + 46), k_txt, k_font, (*accent, 255), tracking=4)
 
-    q_font, q_lines, q_step = _fit_text_block(d3, "Who was your real Man of the Match?", "black", (38, 34, 30), 780, 2)
+    q_prompt = "How will the second half play out?" if is_ht else "Who was your real Man of the Match?"
+    q_font, q_lines, q_step = _fit_text_block(d3, q_prompt, "black", (38, 34, 30), 780, 2)
     qy = outro_top + 102
     for ql in q_lines:
         qb = d3.textbbox((0, 0), ql, font=q_font)

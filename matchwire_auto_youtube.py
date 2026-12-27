@@ -374,12 +374,9 @@ def _get_telegram_bot_token() -> str:
     return ""
 
 
-def process_live_match_updates() -> None:
-    """Poll live major matches for instant GOAL alerts and HALF TIME stats cards."""
+def process_live_match_updates(max_ht_yt_per_run: int = 2) -> None:
+    """Poll live major matches for instant GOAL alerts and HALF TIME stats (Telegram + YouTube Shorts)."""
     bot_token = _get_telegram_bot_token()
-    if not bot_token:
-        return
-
     seen_matches = _load_json_list(MATCH_SEEN_FILE)
     try:
         live_data = fetch_live_match_updates()
@@ -387,43 +384,103 @@ def process_live_match_updates() -> None:
         log(f"⚠️ Live match poll failed: {exc}")
         return
 
-    subscribers = fetch_bot_subscribers()
+    subscribers = fetch_bot_subscribers() if bot_token else []
     changed = False
 
-    # 1. Live Goal Alerts
-    for goal in live_data.get("goals", []):
-        uid = goal.get("uid")
-        if not uid or uid in seen_matches:
-            continue
-        try:
-            card_path = render_goal_telegram_card(goal, GOAL_CARD_FILE)
-            ok = send_goal_to_telegram(goal, card_path, bot_token, "@matchwirenews")
-            log(f"⚽ Live GOAL card sent={ok}: {goal['scorer']} ({goal['team']['short']} {goal.get('minute', '')})")
-            for sub_id in subscribers:
-                send_goal_to_telegram(goal, card_path, bot_token, str(sub_id))
-            if ok:
-                seen_matches.append(uid)
-                changed = True
-        except Exception as exc:
-            log(f"⚠️ Live goal send error: {exc}")
+    # 1. Live Goal Alerts (Telegram)
+    if bot_token:
+        for goal in live_data.get("goals", []):
+            uid = goal.get("uid")
+            if not uid or uid in seen_matches:
+                continue
+            try:
+                card_path = render_goal_telegram_card(goal, GOAL_CARD_FILE)
+                ok = send_goal_to_telegram(goal, card_path, bot_token, "@matchwirenews")
+                log(f"⚽ Live GOAL card sent={ok}: {goal['scorer']} ({goal['team']['short']} {goal.get('minute', '')})")
+                for sub_id in subscribers:
+                    send_goal_to_telegram(goal, card_path, bot_token, str(sub_id))
+                if ok:
+                    seen_matches.append(uid)
+                    changed = True
+            except Exception as exc:
+                log(f"⚠️ Live goal send error: {exc}")
 
-    # 2. Half-Time Stats Reports
+    # 2. Half-Time Stats Reports (YouTube Shorts + Telegram)
+    ht_yt_count = 0
     for ht in live_data.get("halftimes", []):
         ht_uid = f"ht:{ht['event_id']}"
         if ht_uid in seen_matches:
             continue
-        try:
-            card_path = render_halftime_telegram_card(ht, HT_CARD_FILE)
-            ok = send_halftime_to_telegram(ht, card_path, bot_token, "@matchwirenews")
-            h, a = ht["home"], ht["away"]
-            log(f"⏸️ Half-Time stats card sent={ok}: {h['short']} {h['score']}-{a['score']} {a['short']}")
-            for sub_id in subscribers:
-                send_halftime_to_telegram(ht, card_path, bot_token, str(sub_id))
-            if ok:
-                seen_matches.append(ht_uid)
-                changed = True
-        except Exception as exc:
-            log(f"⚠️ Half-Time send error: {exc}")
+        h, a = ht["home"], ht["away"]
+        league = ht.get("league", "Football")
+        headline = f"{h['short']} {h['score']}-{a['score']} {a['short']} | {league} Half-Time Stats"
+        youtube_url = None
+
+        if ht_yt_count < max_ht_yt_per_run:
+            try:
+                MATCH_JSON_FILE.write_text(json.dumps(ht, indent=2))
+                bullets = []
+                if ht.get("motm"):
+                    motm = ht["motm"]
+                    bullets.append(f"First-Half Star: {motm['name']} ({motm['rating']:.1f} • {motm.get('highlights') or 'Top Star'})")
+                if ht.get("underrated"):
+                    und = ht["underrated"]
+                    bullets.append(f"Key Performer: {und['name']} ({und['rating']:.1f} • {und.get('highlights') or 'Unsung Hero'})")
+
+                METADATA_FILE.write_text(json.dumps({
+                    "title": headline,
+                    "source": "Matchwire",
+                    "link": "https://www.youtube.com/@matchwirenews-m1z",
+                    "summary": f"Half Time: {h['short']} {h['score']} - {a['score']} {a['short']}",
+                    "bullets": bullets,
+                    "badge": f"{league.upper()} HALF TIME",
+                    "hashtags": ["#Matchwire", "#HalfTime", "#Football", "#FootballStats", "#Shorts"],
+                    "tags": ["football", "soccer", "half time", h["short"], a["short"], league, "stats"],
+                }, indent=2))
+
+                subprocess.run(
+                    [PYTHON_BIN, str(BASE_DIR / "youtube_news_short.py"), "--match-file", str(MATCH_JSON_FILE)],
+                    check=True,
+                    cwd=str(BASE_DIR),
+                )
+
+                ht_story = {
+                    "title": headline,
+                    "source": "Matchwire",
+                    "link": "https://www.youtube.com/@matchwirenews-m1z",
+                }
+                video_id = upload_to_youtube(ht_story)
+                youtube_url = f"https://www.youtube.com/shorts/{video_id}"
+                ht_yt_count += 1
+                log(f"🎬 Half-Time Short uploaded: {youtube_url}")
+            except HttpError as exc:
+                err_text = str(exc)
+                log(f"YOUTUBE HALFTIME UPLOAD ERROR: {exc}")
+                if not (
+                    "uploadLimitExceeded" in err_text
+                    or "number of videos they may upload" in err_text
+                    or "rateLimitExceeded" in err_text
+                    or "Video Uploads per day" in err_text
+                    or "Quota exceeded for quota metric" in err_text
+                ):
+                    log(f"⚠️ Skipping HT YT error and continuing Telegram: {exc}")
+            except Exception as exc:
+                log(f"⚠️ Half-Time YouTube generation error: {exc}")
+
+        ok_tg = False
+        if bot_token:
+            try:
+                card_path = render_halftime_telegram_card(ht, HT_CARD_FILE)
+                ok_tg = send_halftime_to_telegram(ht, card_path, bot_token, "@matchwirenews", youtube_url=youtube_url)
+                log(f"⏸️ Half-Time stats card sent={ok_tg}: {h['short']} {h['score']}-{a['score']} {a['short']}")
+                for sub_id in subscribers:
+                    send_halftime_to_telegram(ht, card_path, bot_token, str(sub_id), youtube_url=youtube_url)
+            except Exception as exc:
+                log(f"⚠️ Half-Time Telegram send error: {exc}")
+
+        if ok_tg or youtube_url or not bot_token:
+            seen_matches.append(ht_uid)
+            changed = True
 
     if changed:
         _save_json_list(MATCH_SEEN_FILE, seen_matches[-400:])

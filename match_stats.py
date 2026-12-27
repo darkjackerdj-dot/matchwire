@@ -1309,7 +1309,13 @@ def send_goal_to_telegram(goal: dict, card_path: Path, bot_token: str, chat_id: 
     return send_telegram_photo(card_path, "\n".join(lines), bot_token, chat_id)
 
 
-def send_halftime_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id: str = "@matchwirenews") -> bool:
+def send_halftime_to_telegram(
+    match: dict,
+    card_path: Path,
+    bot_token: str,
+    chat_id: str = "@matchwirenews",
+    youtube_url: str | None = None,
+) -> bool:
     """Send Half-Time Match Stats card + caption to Telegram."""
     if not bot_token or not card_path.exists():
         return False
@@ -1327,5 +1333,7 @@ def send_halftime_to_telegram(match: dict, card_path: Path, bot_token: str, chat
         lines.extend(["", "📊 <b>Half-Time Stats:</b>"])
         for s in match["stats"][:3]:
             lines.append(f"• {s['label']}: <b>{s['home']}</b> vs <b>{s['away']}</b>")
+    if youtube_url:
+        lines.extend(["", f"🎬 <a href=\"{youtube_url}\">Watch Half-Time Stats Short on YouTube</a>"])
     lines.extend(["", "📲 @matchwirenews"])
     return send_telegram_photo(card_path, "\n".join(lines), bot_token, chat_id)
