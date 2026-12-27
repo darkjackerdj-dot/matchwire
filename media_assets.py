@@ -111,6 +111,33 @@ PERSON_INFO_MAP: dict[str, tuple[str, str | None]] = {
     "mourinho": ("Jos%C3%A9_Mourinho", None),
     "luis enrique": ("Luis_Enrique", "psg"),
     "klopp": ("J%C3%BCrgen_Klopp", "liverpool"),
+    "maresca": ("Enzo_Maresca", "chelsea"),
+    "pochettino": ("Mauricio_Pochettino", "manchester united"),
+    "emery": ("Unai_Emery", "aston villa"),
+    "unai emery": ("Unai_Emery", "aston villa"),
+    "de zerbi": ("Roberto_De_Zerbi", "tottenham"),
+    "lampard": ("Frank_Lampard", "chelsea"),
+    "rooney": ("Wayne_Rooney", "manchester united"),
+    "balde": ("Alejandro_Balde", "barcelona"),
+    "alejandro balde": ("Alejandro_Balde", "barcelona"),
+    "gavi": ("Gavi_(footballer)", "barcelona"),
+    "bruno fernandes": ("Bruno_Fernandes", "manchester united"),
+    "fernandes": ("Bruno_Fernandes", "manchester united"),
+    "rashford": ("Marcus_Rashford", "manchester united"),
+    "donnarumma": ("Gianluigi_Donnarumma", "manchester city"),
+    "szoboszlai": ("Dominik_Szoboszlai", "liverpool"),
+    "alexander-arnold": ("Trent_Alexander-Arnold", "liverpool"),
+    "van dijk": ("Virgil_van_Dijk", "liverpool"),
+    "alisson": ("Alisson_Becker", "liverpool"),
+    "courtois": ("Thibaut_Courtois", "real madrid"),
+    "isak": ("Alexander_Isak", "newcastle"),
+    "gyokeres": ("Viktor_Gy%C3%B6keres", "arsenal"),
+    "odegaard": ("Martin_%C3%98degaard", "arsenal"),
+    "rice": ("Declan_Rice", "arsenal"),
+    "pulisic": ("Christian_Pulisic", "ac milan"),
+    "modric": ("Luka_Modri%C4%87", "real madrid"),
+    "dembele": ("Ousmane_Demb%C3%A9l%C3%A9", "psg"),
+    "nuno mendes": ("Nuno_Mendes_(footballer,_born_2002)", "psg"),
 }
 
 
@@ -152,8 +179,63 @@ def _fetch_wiki_portrait_url(slug: str) -> str | None:
     return None
 
 
+def fetch_player_portrait(
+    name: str,
+    out_path: Path,
+    headshot_url: str | None = None,
+    athlete_id: str | None = None,
+) -> Path | None:
+    """Download a player/manager portrait, preferring official ESPN cutouts before Wikipedia fallback."""
+    candidates: list[str] = []
+    if headshot_url:
+        candidates.append(headshot_url)
+    if athlete_id:
+        espn_hs = f"https://a.espncdn.com/i/headshots/soccer/players/full/{athlete_id}.png"
+        if espn_hs not in candidates:
+            candidates.append(espn_hs)
+
+    clean_n = clean_text(name)
+    if clean_n:
+        wiki_src = None
+        slug_direct = urllib.parse.quote(clean_n.replace(" ", "_"))
+        wiki_src = _fetch_wiki_portrait_url(slug_direct)
+        if not wiki_src:
+            try:
+                q = urllib.parse.quote(f"{clean_n} footballer")
+                s_url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={q}&limit=2&namespace=0&format=json"
+                req = urllib.request.Request(s_url, headers=HEADERS)
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                titles = res[1] if len(res) > 1 else []
+                for t in titles:
+                    wiki_src = _fetch_wiki_portrait_url(urllib.parse.quote(t.replace(" ", "_")))
+                    if wiki_src:
+                        break
+            except Exception:
+                pass
+        if wiki_src:
+            candidates.append(wiki_src)
+
+    for url in candidates:
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = resp.read(6 * 1024 * 1024)
+            out_path.write_bytes(data)
+            with Image.open(out_path) as im:
+                if im.width < 180 or im.height < 180:
+                    out_path.unlink(missing_ok=True)
+                    continue
+                im.convert("RGBA").save(out_path, "PNG")
+            return out_path
+        except Exception:
+            out_path.unlink(missing_ok=True)
+            continue
+    return None
+
+
 def resolve_story_assets(title: str, summary: str = "") -> dict:
-    """Detect primary club crest and superstar/legend portrait URL from story text."""
+    """Detect primary club crest and up to 2 player/legend/manager portrait URLs from story text."""
     title_low = clean_text(title).lower()
     full_low = f"{title_low} {clean_text(summary).lower()}"
 
@@ -168,16 +250,24 @@ def resolve_story_assets(title: str, summary: str = "") -> dict:
         if club_id:
             break
 
-    portrait_url = None
+    portrait_urls: list[str] = []
+    seen_slugs: set[str] = set()
     fallback_club_key = None
     for scope in (title_low, full_low):
         for pkey in sorted(PERSON_INFO_MAP.keys(), key=len, reverse=True):
             if _contains_key(scope, pkey):
                 wiki_slug, fb_club = PERSON_INFO_MAP[pkey]
-                portrait_url = _fetch_wiki_portrait_url(wiki_slug)
-                fallback_club_key = fb_club
-                break
-        if portrait_url or fallback_club_key:
+                if wiki_slug in seen_slugs:
+                    continue
+                seen_slugs.add(wiki_slug)
+                if not fallback_club_key and fb_club:
+                    fallback_club_key = fb_club
+                p_url = _fetch_wiki_portrait_url(wiki_slug)
+                if p_url and p_url not in portrait_urls:
+                    portrait_urls.append(p_url)
+                if len(portrait_urls) >= 2:
+                    break
+        if len(portrait_urls) >= 2:
             break
 
     # If article only mentioned a player/manager (e.g. Lamine Yamal or Flick), resolve their club crest
@@ -188,9 +278,15 @@ def resolve_story_assets(title: str, summary: str = "") -> dict:
     if club_id:
         crest_path = download_crest(espn_crest_url(club_id), Path("matchwire_crest.png"))
 
+    inset_path = None
+    if len(portrait_urls) >= 2:
+        inset_path = download_crest(portrait_urls[1], Path("matchwire_inset_portrait.png"))
+
     return {
         "club_name": club_name,
         "club_id": club_id,
         "crest_path": str(crest_path) if crest_path else None,
-        "portrait_url": portrait_url,
+        "portrait_url": portrait_urls[0] if portrait_urls else None,
+        "secondary_portrait_url": portrait_urls[1] if len(portrait_urls) >= 2 else None,
+        "inset_portrait_path": str(inset_path) if inset_path else None,
     }
