@@ -566,28 +566,88 @@ def _paste_circular_inset(canvas: Image.Image, img_path: Path | None, cx: int, c
     return canvas
 
 
+def _motm_tagline(motm: dict) -> str:
+    ks = motm.get("key_stats") or {}
+    g = int(ks.get("goals") or 0)
+    a = int(ks.get("assists") or 0)
+    sv = int(ks.get("saves") or 0)
+    pos = str(motm.get("pos") or "").upper()
+    if sv >= 3 or pos == "G":
+        return "Brick Wall"
+    if g >= 2:
+        return "Match Winner"
+    if g >= 1 and a >= 1:
+        return "Unstoppable"
+    if g >= 1:
+        return "Clinical Display"
+    if a >= 1 or pos in ("AM", "CM", "LM", "RM", "LW", "RW"):
+        return "Playmaker"
+    return "Standout Star"
+
+
+def _paste_tg_portrait(
+    canvas: Image.Image,
+    img_path: Path | None,
+    cx: int,
+    top_y: int,
+    max_h: int,
+    wide_w: int,
+) -> Image.Image:
+    if not img_path or not img_path.exists():
+        return canvas
+    try:
+        mp = Image.open(img_path).convert("RGBA")
+        corners = [mp.getpixel((0, 0))[3], mp.getpixel((mp.width - 1, 0))[3], mp.getpixel((0, mp.height - 1))[3]]
+        is_cutout = any(a < 30 for a in corners)
+        if is_cutout:
+            th = max_h
+            tw = max(90, min(wide_w, int(mp.width * (th / max(1, mp.height)))))
+            th = int(mp.height * (tw / max(1, mp.width)))
+            mp_r = mp.resize((tw, th), Image.Resampling.LANCZOS)
+            canvas.alpha_composite(mp_r, (cx - tw // 2, top_y + max(0, max_h - th)))
+        else:
+            p_fit = ImageOps.fit(mp.convert("RGB"), (wide_w, max_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.08)).convert("RGBA")
+            mask = Image.new("L", (wide_w, max_h), 255)
+            md = ImageDraw.Draw(mask)
+            edge_w = max(36, wide_w // 6)
+            for edge in range(edge_w):
+                val = int(255 * (edge / float(edge_w)))
+                md.line((edge, 0, edge, max_h), fill=min(val, 255))
+                md.line((wide_w - 1 - edge, 0, wide_w - 1 - edge, max_h), fill=min(val, 255))
+            bot_h = max(28, max_h // 6)
+            for dy in range(bot_h):
+                yy = max_h - 1 - dy
+                b_val = int(255 * (dy / float(bot_h)))
+                for xx in range(wide_w):
+                    cur = mask.getpixel((xx, yy))
+                    if b_val < cur:
+                        mask.putpixel((xx, yy), b_val)
+            p_arr = p_fit.split()
+            p_fit = Image.merge("RGBA", (p_arr[0], p_arr[1], p_arr[2], mask))
+            canvas.alpha_composite(p_fit, (cx - wide_w // 2, top_y))
+    except Exception:
+        pass
+    return canvas
+
+
 def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_match.png")) -> Path:
-    """Render a pro 433 + SofaScore style Matchwire Full-Time Stats, Goals/Assists, MOTM Portrait & Table card."""
-    h_rows = match.get("home_goal_rows") or [
-        {"scorer": g, "minute": "", "assist": ""} for g in match.get("home_goals", [])
-    ]
-    a_rows = match.get("away_goal_rows") or [
-        {"scorer": g, "minute": "", "assist": ""} for g in match.get("away_goals", [])
-    ]
-    max_g_rows = max(1, min(5, max(len(h_rows), len(a_rows))))
-    goals_box_h = 74 + max_g_rows * 54
-
-    standings = (match.get("standings_top4") or [])[:4]
-    table_h = 236 if standings else 0
-
-    W = 1080
-    H = 1480 + goals_box_h + table_h
+    """Render a compact 1440x1080 (4:3) Matchwire Full-Time Stats, Goals/Assists, MOTM Portrait & Table card."""
+    W, H = 1440, 1080  # Crisp 4:3 broadcast magazine dashboard
     img = Image.new("RGBA", (W, H), (8, 12, 19, 255))
 
+    scrim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ds = ImageDraw.Draw(scrim)
+    ds.ellipse((60, -120, 740, 420), fill=(16, 185, 129, 36))
+    ds.ellipse((780, -80, 1460, 480), fill=(37, 99, 235, 34))
+    scrim = scrim.filter(ImageFilter.GaussianBlur(70))
+    img = Image.alpha_composite(img, scrim)
+
+    h_rows = match.get("home_goal_rows") or [{"scorer": g, "minute": "", "assist": ""} for g in match.get("home_goals", [])]
+    a_rows = match.get("away_goal_rows") or [{"scorer": g, "minute": "", "assist": ""} for g in match.get("away_goals", [])]
+    standings = (match.get("standings_top4") or [])[:4]
     motm = match.get("motm")
     underrated = match.get("underrated")
 
-    # Fetch MOTM & Underrated Star real portraits (Wikipedia + ESPN athlete cutout fallback)
     motm_img_path = None
     if motm:
         motm_img_path = fetch_player_portrait(
@@ -608,262 +668,243 @@ def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_
     h_crest = download_crest(match["home"]["logo"], Path("matchwire_home_crest.png"))
     a_crest = download_crest(match["away"]["logo"], Path("matchwire_away_crest.png"))
 
-    # 1. Top 433 Hero Stage (y=0..460): stadium spotlight + faint crests + crisp non-cropped MOTM player hero
-    hero_h = 460
-    scrim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ds = ImageDraw.Draw(scrim)
-    ds.ellipse((140, -140, 940, 420), fill=(16, 185, 129, 44))
-    ds.ellipse((-120, -60, 480, 360), fill=(59, 130, 246, 30))
-    img = Image.alpha_composite(img, scrim)
+    d = ImageDraw.Draw(img)
+    # Top Masthead (y=0..78)
+    d.rectangle((0, 0, W, 5), fill=(16, 185, 129, 255))
+    d.rectangle((48, 32, 62, 46), fill=(220, 38, 38, 255))
+    d.text((76, 24), "MATCHWIRE", font=_font(FONT_BLACK, 25), fill=(246, 248, 251, 255))
 
-    for cp, cx_wm in ((h_crest, 160), (a_crest, W - 160)):
+    lg_txt = f"{match['league']}  •  FULL TIME"
+    lb = d.textbbox((0, 0), lg_txt, font=_font(FONT_COND, 22))
+    d.rounded_rectangle((W - 48 - (lb[2] - lb[0]) - 30, 20, W - 48, 58), radius=8, fill=(10, 16, 26, 225), outline=(16, 185, 129, 175), width=1)
+    d.text((W - 48 - (lb[2] - lb[0]) - 15, 28), lg_txt, font=_font(FONT_COND, 22), fill=(16, 185, 129, 255))
+
+    # ==========================================================
+    # LEFT COLUMN (x=44..768, w=724)
+    # ==========================================================
+    lx0, lx1 = 44, 768
+    lcx = (lx0 + lx1) // 2  # 406
+
+    # 1. Left-Top: Hero Backdrop + Scoreboard (y=80..414)
+    d.rounded_rectangle((lx0, 80, lx1, 414), radius=18, fill=(12, 18, 29, 238), outline=(255, 255, 255, 42), width=1)
+    d.rectangle((lx0, 80, lx1, 85), fill=(16, 185, 129, 255))
+
+    for cp, cx_wm in ((h_crest, 160), (a_crest, lx1 - 116)):
         if cp and cp.exists():
             try:
-                wm = Image.open(cp).convert("RGBA").resize((240, 240), Image.Resampling.LANCZOS)
+                wm = Image.open(cp).convert("RGBA").resize((130, 130), Image.Resampling.LANCZOS)
                 r, g, b, al = wm.split()
                 wm = Image.merge("RGBA", (r, g, b, al.point(lambda p: int(p * 0.14))))
-                img.alpha_composite(wm, (cx_wm - 120, 48))
+                img.alpha_composite(wm, (cx_wm - 65, 92))
             except Exception:
                 pass
 
     if motm_img_path and motm_img_path.exists():
-        try:
-            mp = Image.open(motm_img_path).convert("RGBA")
-            # Check if official transparent cutout (ESPN PNG) or full opaque photo (Wikipedia)
-            corners = [mp.getpixel((0, 0))[3], mp.getpixel((mp.width - 1, 0))[3], mp.getpixel((0, mp.height - 1))[3]]
-            is_cutout = any(a < 30 for a in corners)
-            if is_cutout:
-                target_h = 268
-                target_w = max(120, int(mp.width * (target_h / max(1, mp.height))))
-                mp_r = mp.resize((target_w, target_h), Image.Resampling.LANCZOS)
-                px = (W - target_w) // 2
-                img.alpha_composite(mp_r, (px, 28))
-            else:
-                # Feather opaque portrait smoothly into a wide studio plate instead of chopping off forehead
-                p_fit = ImageOps.fit(mp.convert("RGB"), (420, 272), method=Image.Resampling.LANCZOS, centering=(0.5, 0.08)).convert("RGBA")
-                mask = Image.new("L", (420, 272), 255)
-                md = ImageDraw.Draw(mask)
-                for edge in range(60):
-                    val = int(255 * (edge / 60.0))
-                    md.line((edge, 0, edge, 272), fill=min(val, 255))
-                    md.line((419 - edge, 0, 419 - edge, 272), fill=min(val, 255))
-                p_arr = p_fit.split()
-                new_a = Image.composite(mask, Image.new("L", (420, 272), 0), mask)
-                p_fit = Image.merge("RGBA", (p_arr[0], p_arr[1], p_arr[2], new_a))
-                img.alpha_composite(p_fit, ((W - 420) // 2, 18))
-        except Exception:
-            pass
-
-    fade = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    df = ImageDraw.Draw(fade)
-    for y in range(0, 74):
-        df.line((0, y, W, y), fill=(8, 12, 19, int(130 * (1 - y / 74))))
-    for y in range(215, 290):
-        ratio = (y - 215) / 75.0
-        df.line((0, y, W, y), fill=(8, 12, 19, int(230 * (ratio ** 1.2))))
-    img = Image.alpha_composite(img, fade)
-
-    # Top-right circular inset portrait of Underrated Star (433 style dual spotlight!)
+        img = _paste_tg_portrait(img, motm_img_path, cx=lcx, top_y=86, max_h=142, wide_w=260)
     if und_img_path and und_img_path.exists():
-        img = _paste_circular_inset(img, und_img_path, cx=W - 140, cy=188, diameter=136)
+        img = _paste_circular_inset(img, und_img_path, cx=lx1 - 68, cy=146, diameter=94)
 
     d = ImageDraw.Draw(img)
-    # Top Masthead
-    d.rectangle((0, 0, W, 6), fill=(16, 185, 129, 255))
-    d.rectangle((54, 42, 68, 56), fill=(220, 38, 38, 255))
-    d.text((82, 34), "MATCHWIRE", font=_font(FONT_BLACK, 25), fill=(246, 248, 251, 255))
-    lg_txt = f"{match['league']}  •  FULL TIME"
-    lb = d.textbbox((0, 0), lg_txt, font=_font(FONT_COND, 22))
-    d.rounded_rectangle((W - 54 - (lb[2] - lb[0]) - 30, 30, W - 54, 68), radius=8, fill=(10, 16, 26, 225), outline=(16, 185, 129, 175), width=1)
-    d.text((W - 54 - (lb[2] - lb[0]) - 15, 38), lg_txt, font=_font(FONT_COND, 22), fill=(16, 185, 129, 255))
+    d.line((lx0 + 26, 226, lx1 - 26, 226), fill=(255, 255, 255, 26), width=1)
 
-    # 433-Style Scoreboard Strip Overlaid cleanly (y=268..480)
-    sb_y0, sb_y1 = 272, 476
-    d.rounded_rectangle((46, sb_y0, W - 46, sb_y1), radius=20, fill=(12, 18, 29, 232), outline=(255, 255, 255, 48), width=1)
-    d.rectangle((46, sb_y0, W - 46, sb_y0 + 4), fill=(16, 185, 129, 250))
-
-    img = _paste_bright_crest(img, h_crest, 212, sb_y0 + 88, 118)
-    img = _paste_bright_crest(img, a_crest, W - 212, sb_y0 + 88, 118)
+    img = _paste_bright_crest(img, h_crest, lx0 + 124, 294, 96)
+    img = _paste_bright_crest(img, a_crest, lx1 - 124, 294, 96)
     d = ImageDraw.Draw(img)
 
     score_txt = f"{match['home']['score']}  -  {match['away']['score']}"
-    sf = _font(FONT_BLACK, 88)
+    sf = _font(FONT_BLACK, 74)
     sb = d.textbbox((0, 0), score_txt, font=sf)
-    d.text(((W - (sb[2] - sb[0])) // 2, sb_y0 + 38), score_txt, font=sf, fill=(248, 250, 252, 255))
+    d.text((lcx - (sb[2] - sb[0]) // 2, 248), score_txt, font=sf, fill=(248, 250, 252, 255))
 
-    nf = _font(FONT_BOLD, 26)
-    for txt, cx in ((match["home"]["short"], 212), (match["away"]["short"], W - 212)):
-        short_t = txt[:16]
+    nf = _font(FONT_BOLD, 24)
+    for txt, cx in ((match["home"]["short"], lx0 + 124), (match["away"]["short"], lx1 - 124)):
+        short_t = txt[:15]
         nb = d.textbbox((0, 0), short_t, font=nf)
-        d.text((cx - (nb[2] - nb[0]) // 2, sb_y0 + 162), short_t, font=nf, fill=(240, 245, 251, 255))
+        d.text((cx - (nb[2] - nb[0]) // 2, 356), short_t, font=nf, fill=(240, 245, 251, 255))
 
     if match.get("venue"):
-        vf = _font(FONT_MED, 18)
-        vtxt = str(match["venue"])[:34]
+        vf = _font(FONT_MED, 17)
+        vtxt = str(match["venue"])[:32]
         vb = d.textbbox((0, 0), vtxt, font=vf)
-        d.text(((W - (vb[2] - vb[0])) // 2, sb_y0 + 148), vtxt, font=vf, fill=(142, 158, 178, 255))
+        d.text((lcx - (vb[2] - vb[0]) // 2, 368), vtxt, font=vf, fill=(142, 158, 178, 255))
 
-    # 2. Dedicated GOALS & ASSISTS Card
-    gy0 = sb_y1 + 18
-    gy1 = gy0 + goals_box_h
-    d.rounded_rectangle((46, gy0, W - 46, gy1), radius=18, fill=(12, 18, 29, 238), outline=(255, 255, 255, 36), width=1)
-    d.text((82, gy0 + 18), "GOALS & ASSISTS", font=_font(FONT_COND, 21), fill=(16, 185, 129, 255))
-    d.line((W // 2, gy0 + 52, W // 2, gy1 - 16), fill=(255, 255, 255, 24), width=1)
+    # 2. Left-Middle: GOALS & ASSISTS (y=428..700)
+    gy0, gy1 = 428, 700
+    d.rounded_rectangle((lx0, gy0, lx1, gy1), radius=18, fill=(12, 18, 29, 238), outline=(255, 255, 255, 36), width=1)
+    d.text((lx0 + 26, gy0 + 14), "GOALS & ASSISTS", font=_font(FONT_COND, 19), fill=(16, 185, 129, 255))
+    d.line((lcx, gy0 + 46, lcx, gy1 - 14), fill=(255, 255, 255, 24), width=1)
 
-    sc_font = _font(FONT_BOLD, 21)
-    as_font = _font(FONT_MED, 17)
-    row_y = gy0 + 54
-    for idx_row in range(max_g_rows):
+    sc_font = _font(FONT_BOLD, 19)
+    as_font = _font(FONT_MED, 15)
+    row_y = gy0 + 48
+    for idx_row in range(4):
         if idx_row < len(h_rows):
             gr = h_rows[idx_row]
-            main_txt = f"{gr['minute']}  {gr['scorer']}".strip() if gr.get("minute") else gr["scorer"]
-            d.text((82, row_y), main_txt[:28], font=sc_font, fill=(240, 245, 251, 255))
+            main_txt = f"{gr['minute']} {gr['scorer']}".strip() if gr.get("minute") else gr["scorer"]
+            d.text((lx0 + 26, row_y), main_txt[:26], font=sc_font, fill=(240, 245, 251, 255))
             if gr.get("assist"):
-                d.text((82, row_y + 24), f"Asst: {gr['assist'][:28]}", font=as_font, fill=(56, 189, 248, 255))
+                d.text((lx0 + 26, row_y + 22), f"Asst: {gr['assist'][:26]}", font=as_font, fill=(56, 189, 248, 255))
         elif idx_row == 0 and not h_rows:
-            d.text((82, row_y + 8), "No goals", font=as_font, fill=(125, 140, 158, 255))
+            d.text((lx0 + 26, row_y + 8), "No goals", font=as_font, fill=(125, 140, 158, 255))
 
         if idx_row < len(a_rows):
             gr = a_rows[idx_row]
-            main_txt = f"{gr['minute']}  {gr['scorer']}".strip() if gr.get("minute") else gr["scorer"]
-            d.text((W // 2 + 28, row_y), main_txt[:28], font=sc_font, fill=(240, 245, 251, 255))
+            main_txt = f"{gr['minute']} {gr['scorer']}".strip() if gr.get("minute") else gr["scorer"]
+            d.text((lcx + 20, row_y), main_txt[:26], font=sc_font, fill=(240, 245, 251, 255))
             if gr.get("assist"):
-                d.text((W // 2 + 28, row_y + 24), f"Asst: {gr['assist'][:28]}", font=as_font, fill=(56, 189, 248, 255))
+                d.text((lcx + 20, row_y + 22), f"Asst: {gr['assist'][:26]}", font=as_font, fill=(56, 189, 248, 255))
         elif idx_row == 0 and not a_rows:
-            d.text((W // 2 + 28, row_y + 8), "No goals", font=as_font, fill=(125, 140, 158, 255))
-        row_y += 54
+            d.text((lcx + 20, row_y + 8), "No goals", font=as_font, fill=(125, 140, 158, 255))
+        row_y += 52
 
-    # 3. SofaScore-Style MAN OF THE MATCH + UNDERRATED STAR Showcase
-    sp_y0 = gy1 + 18
-    sp_y1 = sp_y0 + 300
-    left_w = 574
-    d.rounded_rectangle((46, sp_y0, 46 + left_w, sp_y1), radius=18, fill=(13, 20, 33, 242), outline=(59, 130, 246, 135), width=1)
-    d.rectangle((46, sp_y0, 46 + left_w, sp_y0 + 5), fill=(59, 130, 246, 255))
-    d.text((74, sp_y0 + 20), "MAN OF THE MATCH", font=_font(FONT_COND, 20), fill=(96, 165, 250, 255))
+    # 3. Left-Bottom: MATCH STATS (y=714..1016)
+    st_y0, st_y1 = 714, 1016
+    d.rounded_rectangle((lx0, st_y0, lx1, st_y1), radius=18, fill=(12, 18, 29, 238), outline=(255, 255, 255, 36), width=1)
+    d.text((lx0 + 26, st_y0 + 16), "MATCH STATS", font=_font(FONT_COND, 19), fill=(16, 185, 129, 255))
 
-    if motm:
-        # Vibrant SofaScore Blue Rating Badge
-        r_str = f"{motm['rating']:.1f}"
-        d.rounded_rectangle((74, sp_y0 + 54, 178, sp_y0 + 124), radius=12, fill=(37, 99, 235, 255))
-        rb = d.textbbox((0, 0), r_str, font=_font(FONT_BLACK, 40))
-        d.text((74 + (104 - (rb[2] - rb[0])) // 2, sp_y0 + 66), r_str, font=_font(FONT_BLACK, 40), fill=(255, 255, 255, 255))
-
-        d.text((196, sp_y0 + 56), motm["name"][:20], font=_font(FONT_BLACK, 28), fill=(246, 248, 251, 255))
-        d.text((196, sp_y0 + 94), f"{motm['team_name']}  •  {motm.get('pos') or 'STAR'}", font=_font(FONT_SEMI, 20), fill=(168, 182, 200, 255))
-
-        # SofaScore Tabular Stat Rows with 1px hairline dividers
-        ks = motm.get("key_stats") or {}
-        tab_rows = [
-            ("GOALS / ASSISTS", f"{ks.get('goals', 0)}G  /  {ks.get('assists', 0)}A"),
-            ("SHOTS (ON TARGET)", f"{ks.get('shots', 0)} ({ks.get('sot', 0)})"),
-            ("HIGHLIGHTS", (motm.get("highlights") or "Top Performer")[:22]),
-        ]
-        ty = sp_y0 + 148
-        for idx_t, (k_lbl, v_lbl) in enumerate(tab_rows):
-            d.line((74, ty, 46 + left_w - 28, ty), fill=(255, 255, 255, 26), width=1)
-            d.text((74, ty + 11), k_lbl, font=_font(FONT_COND, 18), fill=(150, 166, 186, 255))
-            vb = d.textbbox((0, 0), v_lbl, font=_font(FONT_BOLD, 20))
-            d.text((46 + left_w - 28 - (vb[2] - vb[0]), ty + 9), v_lbl, font=_font(FONT_BOLD, 20), fill=(244, 248, 252, 255))
-            ty += 46
-
-    # Right Side: UNDERRATED STAR Card + optional portrait inset
-    ux0 = 46 + left_w + 18
-    ux1 = W - 46
-    d.rounded_rectangle((ux0, sp_y0, ux1, sp_y1), radius=18, fill=(12, 19, 30, 242), outline=(16, 185, 129, 135), width=1)
-    d.rectangle((ux0, sp_y0, ux1, sp_y0 + 5), fill=(16, 185, 129, 255))
-    d.text((ux0 + 24, sp_y0 + 20), "UNDERRATED STAR", font=_font(FONT_COND, 20), fill=(16, 185, 129, 255))
-    if underrated:
-        ur_str = f"{underrated['rating']:.1f}"
-        d.rounded_rectangle((ux0 + 24, sp_y0 + 54, ux0 + 122, sp_y0 + 118), radius=12, fill=(16, 185, 129, 255))
-        urb = d.textbbox((0, 0), ur_str, font=_font(FONT_BLACK, 36))
-        d.text((ux0 + 24 + (98 - (urb[2] - urb[0])) // 2, sp_y0 + 65), ur_str, font=_font(FONT_BLACK, 36), fill=(7, 11, 17, 255))
-        if und_img_path and und_img_path.exists():
-            img = _paste_circular_inset(img, und_img_path, cx=ux1 - 74, cy=sp_y0 + 92, diameter=88, border_color=(16, 185, 129, 230))
-            d = ImageDraw.Draw(img)
-
-        d.text((ux0 + 24, sp_y0 + 150), underrated["name"][:20], font=_font(FONT_BLACK, 27), fill=(246, 248, 251, 255))
-        d.text((ux0 + 24, sp_y0 + 188), f"{underrated['team_name']}  •  {underrated.get('pos') or 'KEY'}", font=_font(FONT_SEMI, 20), fill=(168, 182, 198, 255))
-        d.line((ux0 + 24, sp_y0 + 228, ux1 - 24, sp_y0 + 228), fill=(255, 255, 255, 26), width=1)
-        d.text((ux0 + 24, sp_y0 + 244), (underrated.get("highlights") or "Unsung Hero")[:28], font=_font(FONT_BOLD, 21), fill=(16, 185, 129, 255))
-
-    # 4. Team Match Stats Card
-    st_y0 = sp_y1 + 18
-    st_y1 = st_y0 + 372
-    d.rounded_rectangle((46, st_y0, W - 46, st_y1), radius=18, fill=(12, 18, 29, 238), outline=(255, 255, 255, 36), width=1)
-    d.text((82, st_y0 + 20), "MATCH STATS", font=_font(FONT_COND, 22), fill=(16, 185, 129, 255))
-
-    sy = st_y0 + 66
-    val_f = _font(FONT_BLACK, 24)
-    lbl_f = _font(FONT_SEMI, 21)
+    sy = st_y0 + 50
+    val_f = _font(FONT_BLACK, 20)
+    lbl_f = _font(FONT_SEMI, 18)
     for row in match.get("stats", [])[:5]:
         hv, av, lbl = row["home"], row["away"], row["label"]
         hn, an = row["h_num"], row["a_num"]
         tot = (hn + an) if (hn + an) > 0 else 1.0
         h_ratio = hn / tot
 
-        d.text((82, sy), hv, font=val_f, fill=(246, 248, 251, 255))
+        d.text((lx0 + 26, sy), hv, font=val_f, fill=(246, 248, 251, 255))
         lb = d.textbbox((0, 0), lbl, font=lbl_f)
-        d.text(((W - (lb[2] - lb[0])) // 2, sy + 2), lbl, font=lbl_f, fill=(175, 190, 206, 255))
+        d.text((lcx - (lb[2] - lb[0]) // 2, sy + 1), lbl, font=lbl_f, fill=(175, 190, 206, 255))
         ab = d.textbbox((0, 0), av, font=val_f)
-        d.text((W - 82 - (ab[2] - ab[0]), sy), av, font=val_f, fill=(246, 248, 251, 255))
+        d.text((lx1 - 26 - (ab[2] - ab[0]), sy), av, font=val_f, fill=(246, 248, 251, 255))
 
-        bar_y = sy + 35
-        bar_w = W - 164
-        split_x = 82 + int(bar_w * h_ratio)
-        d.rounded_rectangle((82, bar_y, W - 82, bar_y + 11), radius=5, fill=(56, 189, 248, 215))
-        d.rounded_rectangle((82, bar_y, max(94, split_x), bar_y + 11), radius=5, fill=(16, 185, 129, 250))
-        sy += 58
+        bar_y = sy + 28
+        bx0, bx1 = lx0 + 26, lx1 - 26
+        bar_w = bx1 - bx0
+        split_x = bx0 + max(14, min(bar_w - 14, int(bar_w * h_ratio)))
+        d.rounded_rectangle((bx0, bar_y, bx1, bar_y + 10), radius=5, fill=(56, 189, 248, 215))
+        d.rounded_rectangle((bx0, bar_y, split_x, bar_y + 10), radius=5, fill=(16, 185, 129, 250))
+        sy += 49
 
-    # 5. Top Player Ratings Strip
-    tp_y0 = st_y1 + 18
-    tp_y1 = tp_y0 + 160
-    d.rounded_rectangle((46, tp_y0, W - 46, tp_y1), radius=16, fill=(12, 18, 29, 238), outline=(255, 255, 255, 34), width=1)
-    d.text((82, tp_y0 + 16), "TOP PLAYER RATINGS", font=_font(FONT_COND, 20), fill=(168, 182, 198, 255))
+    # ==========================================================
+    # RIGHT COLUMN (x=786..1396, w=610)
+    # ==========================================================
+    rx0, rx1 = 786, W - 44
 
+    # 4. Right-Top: Electric-Blue MAN OF THE MATCH Spotlight (y=80..414)
+    d.rounded_rectangle((rx0, 80, rx1, 414), radius=18, fill=(12, 19, 32, 242), outline=(59, 130, 246, 155), width=2)
+    d.rectangle((rx0, 80, rx1, 85), fill=(37, 99, 235, 255))
+
+    if motm_img_path and motm_img_path.exists():
+        img = _paste_tg_portrait(img, motm_img_path, cx=rx1 - 118, top_y=114, max_h=288, wide_w=228)
+        d = ImageDraw.Draw(img)
+
+    d.text((rx0 + 24, 102), "MAN OF THE MATCH", font=_font(FONT_COND, 19), fill=(96, 165, 250, 255))
+    if motm:
+        d.text((rx0 + 24, 128), _motm_tagline(motm), font=_font(FONT_BLACK, 34), fill=(248, 250, 252, 255))
+
+        r_str = f"{motm['rating']:.1f}"
+        d.rounded_rectangle((rx0 + 24, 178, rx0 + 116, 240), radius=10, fill=(37, 99, 235, 255))
+        rb = d.textbbox((0, 0), r_str, font=_font(FONT_BLACK, 34))
+        d.text((rx0 + 24 + (92 - (rb[2] - rb[0])) // 2, 189), r_str, font=_font(FONT_BLACK, 34), fill=(255, 255, 255, 255))
+
+        d.text((rx0 + 130, 180), motm["name"][:18], font=_font(FONT_BLACK, 24), fill=(246, 248, 251, 255))
+        d.text((rx0 + 130, 212), f"{motm['team_name']}  •  {motm.get('pos') or 'STAR'}", font=_font(FONT_SEMI, 17), fill=(168, 182, 200, 255))
+
+        ks = motm.get("key_stats") or {}
+        tab_rows = [
+            ("GOALS / ASSISTS", f"{ks.get('goals', 0)}G / {ks.get('assists', 0)}A"),
+            ("SHOTS (ON TARGET)", f"{ks.get('shots', 0)} ({ks.get('sot', 0)})"),
+            ("SAVES" if ks.get("saves", 0) > 0 else "HIGHLIGHTS", f"{ks['saves']} Saves" if ks.get("saves", 0) > 0 else (motm.get("highlights") or "MVP")[:16]),
+        ]
+        ty = 262
+        tx_end = rx0 + 368
+        for k_lbl, v_lbl in tab_rows:
+            d.line((rx0 + 24, ty, tx_end, ty), fill=(255, 255, 255, 28), width=1)
+            d.text((rx0 + 24, ty + 11), k_lbl, font=_font(FONT_COND, 16), fill=(150, 166, 186, 255))
+            vb = d.textbbox((0, 0), v_lbl, font=_font(FONT_BOLD, 18))
+            d.text((tx_end - (vb[2] - vb[0]), ty + 9), v_lbl, font=_font(FONT_BOLD, 18), fill=(244, 248, 252, 255))
+            ty += 46
+
+    # 5. Right-Middle: Emerald UNDERRATED STAR (y=428..598)
+    d.rounded_rectangle((rx0, 428, rx1, 598), radius=18, fill=(12, 19, 30, 242), outline=(16, 185, 129, 145), width=1)
+    d.rectangle((rx0, 428, rx1, 433), fill=(16, 185, 129, 255))
+    d.text((rx0 + 24, 446), "UNDERRATED STAR", font=_font(FONT_COND, 19), fill=(16, 185, 129, 255))
+    if underrated:
+        ur_str = f"{underrated['rating']:.1f}"
+        d.rounded_rectangle((rx0 + 24, 480, rx0 + 112, 540), radius=10, fill=(16, 185, 129, 255))
+        urb = d.textbbox((0, 0), ur_str, font=_font(FONT_BLACK, 32))
+        d.text((rx0 + 24 + (88 - (urb[2] - urb[0])) // 2, 490), ur_str, font=_font(FONT_BLACK, 32), fill=(7, 11, 17, 255))
+
+        d.text((rx0 + 128, 482), underrated["name"][:20], font=_font(FONT_BLACK, 26), fill=(246, 248, 251, 255))
+        d.text((rx0 + 128, 514), f"{underrated['team_name']}  •  {underrated.get('pos') or 'KEY'}", font=_font(FONT_SEMI, 18), fill=(168, 182, 198, 255))
+        d.text((rx0 + 24, 558), (underrated.get("highlights") or "Unsung Hero")[:34], font=_font(FONT_BOLD, 19), fill=(16, 185, 129, 255))
+
+        if und_img_path and und_img_path.exists():
+            img = _paste_circular_inset(img, und_img_path, cx=rx1 - 68, cy=514, diameter=102, border_color=(16, 185, 129, 235))
+            d = ImageDraw.Draw(img)
+
+    # 6. Right-Bottom: TOP PLAYER RATINGS (+ Optional TOP 4 STANDINGS)
     top_players = match.get("top_ratings", [])[:4]
-    col_w = (W - 164 - 36) // 4
-    for i, tp in enumerate(top_players):
-        px0 = 82 + i * (col_w + 12)
-        d.rounded_rectangle((px0, tp_y0 + 50, px0 + col_w, tp_y1 - 18), radius=12, fill=(18, 26, 40, 230), outline=(255, 255, 255, 26), width=1)
-        r_txt = f"{tp['rating']:.1f}"
-        r_fill = (37, 99, 235, 255) if i == 0 else _rating_color(tp["rating"])
-        r_text_col = (255, 255, 255, 255) if i == 0 else (7, 11, 17, 255)
-        d.rounded_rectangle((px0 + 12, tp_y0 + 62, px0 + 72, tp_y0 + 94), radius=6, fill=r_fill)
-        d.text((px0 + 23, tp_y0 + 66), r_txt, font=_font(FONT_BLACK, 20), fill=r_text_col)
-        d.text((px0 + 82, tp_y0 + 67), tp["team_abbr"], font=_font(FONT_COND, 19), fill=(168, 182, 198, 255))
-        sn = tp["name"].split()[-1][:14]
-        d.text((px0 + 12, tp_y0 + 104), sn, font=_font(FONT_BOLD, 21), fill=(240, 245, 250, 255))
-
-    # 6. Optional Top 4 League Table (433 style bottom table!)
-    cur_bottom = tp_y1
     if standings:
-        tb_y0 = cur_bottom + 18
-        tb_y1 = tb_y0 + 218
-        d.rounded_rectangle((46, tb_y0, W - 46, tb_y1), radius=16, fill=(12, 18, 29, 238), outline=(255, 255, 255, 34), width=1)
-        d.text((82, tb_y0 + 14), f"{match['league']}  •  TOP 4", font=_font(FONT_COND, 19), fill=(16, 185, 129, 255))
-        d.text((W - 210, tb_y0 + 14), "P", font=_font(FONT_COND, 18), fill=(140, 156, 175, 255))
-        d.text((W - 130, tb_y0 + 14), "PTS", font=_font(FONT_COND, 18), fill=(140, 156, 175, 255))
+        tp_y0, tp_y1 = 612, 796
+        d.rounded_rectangle((rx0, tp_y0, rx1, tp_y1), radius=16, fill=(12, 18, 29, 238), outline=(255, 255, 255, 34), width=1)
+        d.text((rx0 + 24, tp_y0 + 14), "TOP PLAYER RATINGS", font=_font(FONT_COND, 18), fill=(168, 182, 198, 255))
+        col_w = (rx1 - rx0 - 60) // 2
+        for i, tp in enumerate(top_players):
+            px0 = rx0 + 24 + (i % 2) * (col_w + 12)
+            py0 = tp_y0 + 44 + (i // 2) * 68
+            d.rounded_rectangle((px0, py0, px0 + col_w, py0 + 58), radius=10, fill=(18, 26, 40, 230), outline=(255, 255, 255, 24), width=1)
+            r_txt = f"{tp['rating']:.1f}"
+            r_fill = (37, 99, 235, 255) if i == 0 else _rating_color(tp["rating"])
+            r_col = (255, 255, 255, 255) if i == 0 else (7, 11, 17, 255)
+            d.rounded_rectangle((px0 + 10, py0 + 13, px0 + 66, py0 + 45), radius=6, fill=r_fill)
+            d.text((px0 + 19, py0 + 17), r_txt, font=_font(FONT_BLACK, 19), fill=r_col)
+            sn = tp["name"].split()[-1][:13]
+            d.text((px0 + 78, py0 + 10), sn, font=_font(FONT_BOLD, 19), fill=(240, 245, 250, 255))
+            hl_short = str(tp.get("highlights") or tp.get("pos", "")).replace("Clean Sheet", "CS")
+            d.text((px0 + 78, py0 + 34), f"{tp['team_abbr']} • {hl_short}"[:22], font=_font(FONT_MED, 14), fill=(148, 164, 184, 255))
 
-        ry = tb_y0 + 48
+        tb_y0, tb_y1 = 810, 1016
+        d.rounded_rectangle((rx0, tb_y0, rx1, tb_y1), radius=16, fill=(12, 18, 29, 238), outline=(255, 255, 255, 34), width=1)
+        d.text((rx0 + 24, tb_y0 + 12), f"{match['league']}  •  TOP 4", font=_font(FONT_COND, 18), fill=(16, 185, 129, 255))
+        d.text((rx1 - 148, tb_y0 + 12), "P", font=_font(FONT_COND, 17), fill=(140, 156, 175, 255))
+        d.text((rx1 - 76, tb_y0 + 12), "PTS", font=_font(FONT_COND, 17), fill=(140, 156, 175, 255))
+
+        ry = tb_y0 + 44
         for idx_s, srow in enumerate(standings):
             if idx_s > 0:
-                d.line((82, ry - 4, W - 82, ry - 4), fill=(255, 255, 255, 20), width=1)
-            d.text((82, ry + 6), str(srow["rank"]), font=_font(FONT_BLACK, 20), fill=(16, 185, 129, 255) if idx_s == 0 else (180, 194, 210, 255))
+                d.line((rx0 + 24, ry - 4, rx1 - 24, ry - 4), fill=(255, 255, 255, 18), width=1)
+            d.text((rx0 + 24, ry + 5), str(srow["rank"]), font=_font(FONT_BLACK, 19), fill=(16, 185, 129, 255) if idx_s == 0 else (180, 194, 210, 255))
             tc = download_crest(srow.get("logo") or "", Path(f"matchwire_tbl_crest_{idx_s}.png"))
             if tc and tc.exists():
-                img = _paste_bright_crest(img, tc, 134, ry + 17, 26)
+                img = _paste_bright_crest(img, tc, rx0 + 70, ry + 15, 24)
                 d = ImageDraw.Draw(img)
-            d.text((160, ry + 6), srow["name"][:24], font=_font(FONT_BOLD, 21), fill=(244, 247, 251, 255))
-            d.text((W - 212, ry + 6), str(srow["played"]), font=_font(FONT_MED, 20), fill=(180, 194, 210, 255))
-            d.text((W - 130, ry + 6), str(srow["points"]), font=_font(FONT_BLACK, 21), fill=(246, 248, 251, 255))
+            d.text((rx0 + 96, ry + 5), srow["name"][:20], font=_font(FONT_BOLD, 19), fill=(244, 247, 251, 255))
+            d.text((rx1 - 150, ry + 5), str(srow["played"]), font=_font(FONT_MED, 19), fill=(180, 194, 210, 255))
+            d.text((rx1 - 76, ry + 5), str(srow["points"]), font=_font(FONT_BLACK, 20), fill=(246, 248, 251, 255))
             ry += 40
-        cur_bottom = tb_y1
+    else:
+        tp_y0, tp_y1 = 612, 1016
+        d.rounded_rectangle((rx0, tp_y0, rx1, tp_y1), radius=16, fill=(12, 18, 29, 238), outline=(255, 255, 255, 34), width=1)
+        d.text((rx0 + 24, tp_y0 + 18), "TOP PLAYER RATINGS", font=_font(FONT_COND, 20), fill=(168, 182, 198, 255))
+        col_w = (rx1 - rx0 - 60) // 2
+        for i, tp in enumerate(top_players):
+            px0 = rx0 + 24 + (i % 2) * (col_w + 12)
+            py0 = tp_y0 + 58 + (i // 2) * 168
+            d.rounded_rectangle((px0, py0, px0 + col_w, py0 + 150), radius=12, fill=(18, 26, 40, 230), outline=(255, 255, 255, 26), width=1)
+            r_txt = f"{tp['rating']:.1f}"
+            r_fill = (37, 99, 235, 255) if i == 0 else _rating_color(tp["rating"])
+            r_col = (255, 255, 255, 255) if i == 0 else (7, 11, 17, 255)
+            d.rounded_rectangle((px0 + 16, py0 + 18, px0 + 86, py0 + 58), radius=8, fill=r_fill)
+            d.text((px0 + 28, py0 + 24), r_txt, font=_font(FONT_BLACK, 24), fill=r_col)
+            d.text((px0 + 100, py0 + 26), f"{tp['team_abbr']}  •  {tp.get('pos', '')}", font=_font(FONT_COND, 19), fill=(168, 182, 198, 255))
+            d.text((px0 + 16, py0 + 74), tp["name"][:18], font=_font(FONT_BOLD, 22), fill=(240, 245, 250, 255))
+            d.text((px0 + 16, py0 + 108), (tp.get("highlights") or "Solid display")[:24], font=_font(FONT_MED, 17), fill=(148, 164, 184, 255))
 
-    # Footer
-    fy = cur_bottom + 24
-    d.text((54, fy), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
+    # Footer (y=1036)
+    d.text((48, 1036), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
     cb = d.textbbox((0, 0), "@matchwirenews", font=_font(FONT_BOLD, 22))
-    d.text((W - 54 - (cb[2] - cb[0]), fy - 2), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
+    d.text((W - 48 - (cb[2] - cb[0]), 1034), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
 
     img.convert("RGB").save(out_path, "PNG")
     return out_path
@@ -954,16 +995,14 @@ def send_match_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id
 
 
 def render_goal_telegram_card(goal: dict, out_path: Path = Path("matchwire_tg_goal.png")) -> Path:
-    """Render a crisp 1080x960 Matchwire GOAL Alert graphic PNG for Telegram Status & Channel."""
-    from PIL import ImageOps
-
-    W, H = 1080, 960
+    """Render a crisp 1280x960 (4:3) Matchwire GOAL Alert graphic PNG for Telegram."""
+    W, H = 1280, 960
     img = Image.new("RGBA", (W, H), (8, 12, 19, 255))
 
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
-    gd.ellipse((140, -140, 940, 560), fill=(16, 185, 129, 55))
-    gd.ellipse((-80, 420, 420, 920), fill=(245, 158, 11, 35))
+    gd.ellipse((180, -140, 1100, 560), fill=(16, 185, 129, 55))
+    gd.ellipse((-80, 420, 480, 920), fill=(245, 158, 11, 35))
     glow = glow.filter(ImageFilter.GaussianBlur(70))
     img = Image.alpha_composite(img, glow)
     d = ImageDraw.Draw(img)
@@ -997,15 +1036,15 @@ def render_goal_telegram_card(goal: dict, out_path: Path = Path("matchwire_tg_go
     team = goal["team"]
     crest_path = download_crest(team.get("logo") or espn_crest_url(team["id"]), Path(f"matchwire_goal_team_{team['id']}.png"))
     if crest_path and crest_path.exists():
-        img = _paste_bright_crest(img, crest_path, 161, 382, 142)
+        img = _paste_bright_crest(img, crest_path, 168, 382, 148)
         d = ImageDraw.Draw(img)
 
-    sx = 272 if crest_path and crest_path.exists() else 84
-    d.text((sx, 312), goal["scorer"][:24], font=_font(FONT_BLACK, 54), fill=(246, 248, 251, 255))
-    sub_line = f"{team['name']}"
+    sx = 286 if crest_path and crest_path.exists() else 84
+    d.text((sx, 312), goal["scorer"][:28], font=_font(FONT_BLACK, 56), fill=(246, 248, 251, 255))
+    sub_line = f"{team.get('short') or team['name']}"
     if goal.get("assist"):
         sub_line += f"  •  Assist: {goal['assist']}"
-    d.text((sx, 392), sub_line[:44], font=_font(FONT_SEMI, 29), fill=(182, 196, 214, 255))
+    d.text((sx, 392), sub_line[:56], font=_font(FONT_SEMI, 28), fill=(182, 196, 214, 255))
 
     # Live Scoreboard Card underneath
     h = goal["home"]
@@ -1013,17 +1052,17 @@ def render_goal_telegram_card(goal: dict, out_path: Path = Path("matchwire_tg_go
     d.rounded_rectangle((46, 598, W - 46, 860), radius=18, fill=(13, 20, 32, 235), outline=(255, 255, 255, 36), width=1)
     hc_p = download_crest(h.get("logo") or espn_crest_url(h["id"]), Path(f"matchwire_goal_h_{h['id']}.png"))
     ac_p = download_crest(a.get("logo") or espn_crest_url(a["id"]), Path(f"matchwire_goal_a_{a['id']}.png"))
-    img = _paste_bright_crest(img, hc_p, 210, 695, 112)
-    img = _paste_bright_crest(img, ac_p, W - 210, 695, 112)
+    img = _paste_bright_crest(img, hc_p, 260, 695, 114)
+    img = _paste_bright_crest(img, ac_p, W - 260, 695, 114)
 
     d = ImageDraw.Draw(img)
     sc_txt = f"{h['score']}  -  {a['score']}"
-    sc_f = _font(FONT_BLACK, 82)
+    sc_f = _font(FONT_BLACK, 84)
     sb = d.textbbox((0, 0), sc_txt, font=sc_f)
     d.text((W // 2 - (sb[2] - sb[0]) // 2, 650), sc_txt, font=sc_f, fill=(248, 250, 252, 255))
 
     tf = _font(FONT_BOLD, 28)
-    for nm, cx in ((h["short"], 210), (a["short"], W - 210)):
+    for nm, cx in ((h["short"], 260), (a["short"], W - 260)):
         nb = d.textbbox((0, 0), nm[:15], font=tf)
         d.text((cx - (nb[2] - nb[0]) // 2, 782), nm[:15], font=tf, fill=(228, 236, 245, 255))
 
@@ -1037,16 +1076,14 @@ def render_goal_telegram_card(goal: dict, out_path: Path = Path("matchwire_tg_go
 
 
 def render_halftime_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_ht.png")) -> Path:
-    """Render a crisp 1080x1140 Matchwire HALF TIME Stats Graphic PNG for Telegram."""
-    from PIL import ImageOps
-
-    W, H = 1080, 1140
+    """Render a crisp 1280x960 (4:3) Matchwire HALF TIME Stats Graphic PNG for Telegram."""
+    W, H = 1280, 960
     img = Image.new("RGBA", (W, H), (8, 12, 19, 255))
 
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
-    gd.ellipse((140, -140, 940, 520), fill=(245, 158, 11, 45))
-    gd.ellipse((160, 560, 920, 1140), fill=(16, 185, 129, 32))
+    gd.ellipse((180, -140, 1100, 520), fill=(245, 158, 11, 45))
+    gd.ellipse((200, 480, 1080, 960), fill=(16, 185, 129, 32))
     glow = glow.filter(ImageFilter.GaussianBlur(70))
     img = Image.alpha_composite(img, glow)
     d = ImageDraw.Draw(img)
@@ -1062,41 +1099,49 @@ def render_halftime_telegram_card(match: dict, out_path: Path = Path("matchwire_
     d.rounded_rectangle((W - 54 - lw - 34, 30, W - 54, 70), radius=8, fill=(14, 21, 33, 235), outline=(245, 158, 11, 175), width=1)
     d.text((W - 54 - lw - 17, 38), lg_txt, font=lf, fill=(245, 158, 11, 255))
 
-    # Scoreboard Card
+    # Scoreboard Card (y=96..388)
     h = match["home"]
     a = match["away"]
-    d.rounded_rectangle((46, 102, W - 46, 430), radius=20, fill=(13, 20, 32, 235), outline=(255, 255, 255, 36), width=1)
+    d.rounded_rectangle((46, 96, W - 46, 388), radius=20, fill=(13, 20, 32, 235), outline=(255, 255, 255, 36), width=1)
     hc_p = download_crest(h.get("logo") or espn_crest_url(h["id"]), Path(f"matchwire_ht_h_{h['id']}.png"))
     ac_p = download_crest(a.get("logo") or espn_crest_url(a["id"]), Path(f"matchwire_ht_a_{a['id']}.png"))
-    img = _paste_bright_crest(img, hc_p, 220, 208, 128)
-    img = _paste_bright_crest(img, ac_p, W - 220, 208, 128)
+    img = _paste_bright_crest(img, hc_p, 260, 196, 116)
+    img = _paste_bright_crest(img, ac_p, W - 260, 196, 116)
 
     d = ImageDraw.Draw(img)
     sc_txt = f"{h['score']}  -  {a['score']}"
-    sc_f = _font(FONT_BLACK, 88)
+    sc_f = _font(FONT_BLACK, 84)
     sb = d.textbbox((0, 0), sc_txt, font=sc_f)
-    d.text((W // 2 - (sb[2] - sb[0]) // 2, 162), sc_txt, font=sc_f, fill=(248, 250, 252, 255))
+    d.text((W // 2 - (sb[2] - sb[0]) // 2, 152), sc_txt, font=sc_f, fill=(248, 250, 252, 255))
 
-    tf = _font(FONT_BOLD, 30)
-    for nm, cx in ((h["short"], 220), (a["short"], W - 220)):
+    tf = _font(FONT_BOLD, 28)
+    for nm, cx in ((h["short"], 260), (a["short"], W - 260)):
         nb = d.textbbox((0, 0), nm[:15], font=tf)
-        d.text((cx - (nb[2] - nb[0]) // 2, 300), nm[:15], font=tf, fill=(244, 247, 251, 255))
+        d.text((cx - (nb[2] - nb[0]) // 2, 274), nm[:15], font=tf, fill=(244, 247, 251, 255))
 
-    d.line((82, 355, W - 82, 355), fill=(255, 255, 255, 26), width=1)
-    gf = _font(FONT_MED, 22)
-    hg_txt = ", ".join(match["home_goals"][:3]) if match.get("home_goals") else "No goals"
-    ag_txt = ", ".join(match["away_goals"][:3]) if match.get("away_goals") else "No goals"
-    d.text((82, 376), hg_txt[:42], font=gf, fill=(195, 210, 225, 255))
-    ab = d.textbbox((0, 0), ag_txt[:42], font=gf)
-    d.text((W - 82 - (ab[2] - ab[0]), 376), ag_txt[:42], font=gf, fill=(195, 210, 225, 255))
+    d.line((82, 326, W - 82, 326), fill=(255, 255, 255, 26), width=1)
+    gf = _font(FONT_MED, 19)
+    def _short_goals_line(rows, fallback_list):
+        if rows:
+            parts = [f"{r.get('minute', '')} {str(r.get('scorer', '')).split()[-1]}".strip() for r in rows[:4]]
+            return ", ".join(p for p in parts if p)
+        if fallback_list:
+            parts = [str(g).split(" (Asst:")[0] for g in fallback_list[:3]]
+            return ", ".join(parts)
+        return "No goals"
+    hg_txt = _short_goals_line(match.get("home_goal_rows"), match.get("home_goals"))
+    ag_txt = _short_goals_line(match.get("away_goal_rows"), match.get("away_goals"))
+    d.text((82, 344), hg_txt[:50], font=gf, fill=(195, 210, 225, 255))
+    ab = d.textbbox((0, 0), ag_txt[:50], font=gf)
+    d.text((W - 82 - (ab[2] - ab[0]), 344), ag_txt[:50], font=gf, fill=(195, 210, 225, 255))
 
-    # Half-Time Stats Bars
-    d.rounded_rectangle((46, 458, W - 46, 1048), radius=18, fill=(13, 20, 32, 232), outline=(255, 255, 255, 34), width=1)
-    d.text((82, 488), "HALF TIME STATS", font=_font(FONT_COND, 22), fill=(245, 158, 11, 255))
+    # Half-Time Stats Bars (y=410..872)
+    d.rounded_rectangle((46, 410, W - 46, 872), radius=18, fill=(13, 20, 32, 232), outline=(255, 255, 255, 34), width=1)
+    d.text((82, 434), "HALF TIME STATS", font=_font(FONT_COND, 21), fill=(245, 158, 11, 255))
 
-    sy = 545
-    sf_num = _font(FONT_BLACK, 28)
-    sf_lbl = _font(FONT_SEMI, 23)
+    sy = 482
+    sf_num = _font(FONT_BLACK, 25)
+    sf_lbl = _font(FONT_SEMI, 21)
     for row in (match.get("stats") or [])[:5]:
         d.text((82, sy), str(row["home"]), font=sf_num, fill=(244, 247, 251, 255))
         ab = d.textbbox((0, 0), str(row["away"]), font=sf_num)
@@ -1104,20 +1149,20 @@ def render_halftime_telegram_card(match: dict, out_path: Path = Path("matchwire_
         lb = d.textbbox((0, 0), row["label"], font=sf_lbl)
         d.text((W // 2 - (lb[2] - lb[0]) // 2, sy + 2), row["label"], font=sf_lbl, fill=(182, 196, 212, 255))
 
-        bx0, bx1, by = 82, W - 82, sy + 42
+        bx0, bx1, by = 82, W - 82, sy + 36
         bw = bx1 - bx0
         tot = max(row["h_num"] + row["a_num"], 1.0)
         hw = int(bw * (row["h_num"] / tot))
         hw = max(18, min(bw - 18, hw))
-        d.rounded_rectangle((bx0, by, bx1, by + 13), radius=6, fill=(24, 34, 48, 255))
-        d.rounded_rectangle((bx0, by, bx0 + hw - 3, by + 13), radius=6, fill=(16, 185, 129, 255))
-        d.rounded_rectangle((bx0 + hw + 3, by, bx1, by + 13), radius=6, fill=(56, 189, 248, 255))
-        sy += 96
+        d.rounded_rectangle((bx0, by, bx1, by + 12), radius=6, fill=(24, 34, 48, 255))
+        d.rounded_rectangle((bx0, by, bx0 + hw - 3, by + 12), radius=6, fill=(16, 185, 129, 255))
+        d.rounded_rectangle((bx0 + hw + 3, by, bx1, by + 12), radius=6, fill=(56, 189, 248, 255))
+        sy += 76
 
     # Footer
-    d.text((54, 1082), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
+    d.text((54, 902), "MATCHWIRE", font=_font(FONT_BLACK, 22), fill=(220, 228, 238, 255))
     cb = d.textbbox((0, 0), "@matchwirenews", font=_font(FONT_BOLD, 22))
-    d.text((W - 54 - (cb[2] - cb[0]), 1080), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
+    d.text((W - 54 - (cb[2] - cb[0]), 900), "@matchwirenews", font=_font(FONT_BOLD, 22), fill=(16, 185, 129, 255))
 
     img.convert("RGB").save(out_path, "PNG")
     return out_path
