@@ -31,14 +31,17 @@ from news_filter import (
     save_seen_events,
 )
 from match_stats import (
+    fetch_completed_matchday_tables,
     fetch_live_match_updates,
     fetch_recent_finished_matches,
+    render_full_standings_telegram_card,
     render_goal_telegram_card,
     render_halftime_telegram_card,
     render_match_telegram_card,
     send_goal_to_telegram,
     send_halftime_to_telegram,
     send_match_to_telegram,
+    send_table_to_telegram,
     send_telegram_photo,
 )
 
@@ -54,6 +57,8 @@ MATCH_JSON_FILE = BASE_DIR / "matchwire_match.json"
 MATCH_CARD_FILE = BASE_DIR / "matchwire_tg_match.png"
 GOAL_CARD_FILE = BASE_DIR / "matchwire_tg_goal.png"
 HT_CARD_FILE = BASE_DIR / "matchwire_tg_ht.png"
+TABLE_JSON_FILE = BASE_DIR / "matchwire_table.json"
+TABLE_CARD_FILE = BASE_DIR / "matchwire_tg_table.png"
 TG_NEWS_CARD_FILE = BASE_DIR / "matchwire_tg_news.png"
 METADATA_FILE = BASE_DIR / "matchwire_latest.json"
 MAX_STORIES_PER_RUN = 5
@@ -493,11 +498,13 @@ def process_finished_matches(max_tg_per_run: int = 16, max_yt_per_run: int = 4) 
         matches = fetch_recent_finished_matches(max_age_hours=24.0)
     except Exception as exc:
         log(f"⚠️ Match stats poll failed: {exc}")
+        process_end_of_day_tables()
         return
 
     pending = [m for m in matches if m.get("event_id") and m["event_id"] not in seen_matches]
     if not pending:
         log("⚽ No new match results pending.")
+        process_end_of_day_tables()
         return
 
     bot_token = _get_telegram_bot_token()
@@ -579,6 +586,95 @@ def process_finished_matches(max_tg_per_run: int = 16, max_yt_per_run: int = 4) 
             seen_matches.append(eid)
             _save_json_list(MATCH_SEEN_FILE, seen_matches[-400:])
             tg_sent_count += 1
+
+    process_end_of_day_tables()
+
+
+def process_end_of_day_tables(max_tg_per_run: int = 4, max_yt_per_run: int = 2) -> None:
+    """When all fixtures of a matchday for a league are completed, upload full standings to YouTube & Telegram."""
+    seen_matches = _load_json_list(MATCH_SEEN_FILE)
+    try:
+        tables = fetch_completed_matchday_tables(max_age_hours=24.0)
+    except Exception as exc:
+        log(f"⚠️ End-of-day standings check failed: {exc}")
+        return
+
+    pending = [t for t in tables if t.get("uid") and t["uid"] not in seen_matches]
+    if not pending:
+        return
+
+    bot_token = _get_telegram_bot_token()
+    subscribers = fetch_bot_subscribers() if bot_token else []
+    tg_sent = 0
+    yt_sent = 0
+
+    for pkg in pending:
+        if tg_sent >= max_tg_per_run:
+            break
+        uid = pkg["uid"]
+        league = pkg["league"]
+        headline = f"{league} Points Table After Matchday ({pkg['date_label']}) | Full Standings"
+        log(f"📊 Full matchday finished — publishing table: {uid} ({pkg['match_count']} matches)")
+
+        youtube_url = None
+        if yt_sent < max_yt_per_run:
+            try:
+                TABLE_JSON_FILE.write_text(json.dumps(pkg, indent=2))
+                rows = pkg.get("table") or []
+                bullets = [f"#{r['rank']} {r['name']} — {r['points']} pts ({r['gd']})" for r in rows[:3]]
+                METADATA_FILE.write_text(json.dumps({
+                    "title": headline,
+                    "source": "Matchwire",
+                    "link": "https://www.youtube.com/@matchwirenews-m1z",
+                    "summary": f"Updated {league} Full Points Table after {pkg['match_count']} completed match(es).",
+                    "bullets": bullets,
+                    "badge": f"{league.upper()} TABLE",
+                    "hashtags": ["#Matchwire", "#PointsTable", "#Standings", "#Football", "#Shorts"],
+                    "tags": ["football", "points table", "standings", league, "Matchwire"],
+                }, indent=2))
+                subprocess.run(
+                    [PYTHON_BIN, str(BASE_DIR / "youtube_news_short.py"), "--table-file", str(TABLE_JSON_FILE)],
+                    check=True,
+                    cwd=str(BASE_DIR),
+                )
+                tbl_story = {
+                    "title": headline,
+                    "source": "Matchwire",
+                    "link": "https://www.youtube.com/@matchwirenews-m1z",
+                }
+                video_id = upload_to_youtube(tbl_story)
+                youtube_url = f"https://www.youtube.com/shorts/{video_id}"
+                yt_sent += 1
+                log(f"🎬 Full Table Short uploaded: {youtube_url}")
+            except HttpError as exc:
+                err_text = str(exc)
+                log(f"YOUTUBE TABLE UPLOAD ERROR: {exc}")
+                if not (
+                    "uploadLimitExceeded" in err_text
+                    or "number of videos they may upload" in err_text
+                    or "rateLimitExceeded" in err_text
+                    or "Video Uploads per day" in err_text
+                    or "Quota exceeded for quota metric" in err_text
+                ):
+                    log(f"⚠️ Skipping Table YT error and continuing Telegram: {exc}")
+            except Exception as exc:
+                log(f"⚠️ Table YouTube generation error: {exc}")
+
+        ok_tg = False
+        if bot_token:
+            try:
+                card_path = render_full_standings_telegram_card(pkg, TABLE_CARD_FILE)
+                ok_tg = send_table_to_telegram(pkg, card_path, bot_token, "@matchwirenews", youtube_url=youtube_url)
+                log(f"📲 Telegram Full Table sent={ok_tg} ({uid})")
+                for sub_id in subscribers:
+                    send_table_to_telegram(pkg, card_path, bot_token, str(sub_id), youtube_url=youtube_url)
+            except Exception as exc:
+                log(f"⚠️ Telegram table send error: {exc}")
+
+        if ok_tg or youtube_url or not bot_token:
+            seen_matches.append(uid)
+            _save_json_list(MATCH_SEEN_FILE, seen_matches[-400:])
+            tg_sent += 1
 
 
 def fetch_bot_subscribers() -> list:

@@ -2156,10 +2156,240 @@ def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_t
     return out_path
 
 
+def _build_full_table_package(table_pkg: dict) -> tuple[list[dict], list[dict], list[dict], tuple[int, int, int]]:
+    """Build 3-beat dead-center (CX=540) Full League Standings Update YouTube Short."""
+    accent = (16, 185, 129)
+    CX = WIDTH // 2
+    X0, X1 = 58, 1022
+    IX0, IX1 = 96, 984
+
+    league = str(table_pkg.get("league", "LEAGUE")).upper()
+    rows = (table_pkg.get("table") or [])[:20]
+    date_label = table_pkg.get("date_label") or ""
+    m_count = int(table_pkg.get("match_count") or 0)
+    results = table_pkg.get("matches_summary") or []
+
+    # Download crests concurrently for clean rows
+    from concurrent.futures import ThreadPoolExecutor
+    crest_imgs: dict[str, Image.Image | None] = {}
+    def _dl_row(r):
+        p = download_crest(r.get("logo") or "", Path(f"matchwire_yt_ftbl_{r['rank']}.png"))
+        if p and p.exists():
+            try:
+                return str(r["rank"]), Image.open(p).convert("RGBA")
+            except Exception:
+                pass
+        return str(r["rank"]), None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for rk_s, cim in pool.map(_dl_row, rows):
+            crest_imgs[rk_s] = cim
+
+    # Voiceover beats
+    top1 = rows[0] if rows else {"name": "Leaders", "points": "0"}
+    top2 = rows[1] if len(rows) > 1 else None
+    gap_txt = ""
+    if top2:
+        try:
+            diff = int(top1["points"]) - int(top2["points"])
+            gap_txt = (
+                f"leading {top2['name']} by {diff} points"
+                if diff > 0
+                else f"level on {top1['points']} points with {top2['name']}"
+            )
+        except Exception:
+            pass
+
+    s0 = f"{table_pkg.get('league', 'League')} points table update! With all {m_count} matches completed, {top1['name']} sit top with {top1['points']} points"
+    if gap_txt:
+        s0 += f", {gap_txt}."
+    else:
+        s0 += "."
+
+    if len(rows) > 10:
+        b3 = ", ".join(r["name"] for r in rows[-3:])
+        s1 = f"In the lower half and relegation zone, {b3} face a huge battle for survival."
+    elif results:
+        s1 = f"Key scores included {', '.join(results[:2])}."
+    else:
+        s1 = f"Every club in the {table_pkg.get('league', 'league')} knows where they stand after tonight's action."
+
+    s2 = f"Where does your club finish this season? Comment below and follow Matchwire for full tables and match stats!"
+
+    beats = [
+        {"kind": "hook", "speech": _clean_for_speech(s0)},
+        {"kind": "story", "speech": _clean_for_speech(s1)},
+        {"kind": "outro", "speech": _clean_for_speech(s2)},
+    ]
+
+    visuals = []
+    for i in range(3):
+        bg = Image.new("RGB", (540, 960), (7, 11, 17))
+        glow = Image.new("RGBA", (540, 960), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        gd.ellipse((-80, 70 + i * 45, 340, 480 + i * 45), fill=(*accent, 42))
+        gd.ellipse((220, 290 - i * 25, 620, 680 - i * 25), fill=(37, 99, 235, 36))
+        glow = glow.filter(ImageFilter.GaussianBlur(55))
+        bg = Image.alpha_composite(bg.convert("RGBA"), glow).convert("RGB")
+        bg_path = Path(f"matchwire_tbl_bg_{i}.jpg")
+        bg.save(bg_path, "JPEG", quality=92)
+        visuals.append({"bg": bg_path})
+
+    def _draw_table_beat(slice_rows: list[dict], title_sub: str, part_lbl: str, idx_b: int, total_teams: int) -> dict:
+        frm = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        _draw_masthead(ImageDraw.Draw(frm), part_lbl, accent)
+        frm_path = Path(f"matchwire_tbl_hud_{idx_b}_frame.png")
+        frm.save(frm_path)
+
+        crd = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        d = ImageDraw.Draw(crd)
+        d.rounded_rectangle((X0, 214, X1, 1370), radius=20, fill=(10, 15, 24, 242), outline=(255, 255, 255, 42), width=1)
+        d.rectangle((X0, 214, X1, 220), fill=(*accent, 255))
+
+        _draw_tracked_text(d, (IX0, 246), f"{league}  •  {title_sub}", load_font("condensed", 24), (*accent, 255), tracking=2)
+        d.text((IX0, 282), f"All {m_count} Matches Completed ({date_label})", font=load_font("medium", 21), fill=(158, 174, 194, 255))
+
+        hdr_y = 332
+        hf = load_font("condensed", 21)
+        d.text((IX0, hdr_y), "#", font=hf, fill=(145, 160, 178, 255))
+        d.text((IX0 + 114, hdr_y), "CLUB", font=hf, fill=(145, 160, 178, 255))
+        for lbl, cx in (("P", 705), ("GD", 810), ("PTS", 924)):
+            hb = d.textbbox((0, 0), lbl, font=hf)
+            d.text((cx - (hb[2] - hb[0]) // 2, hdr_y), lbl, font=hf, fill=(145, 160, 178, 255))
+        d.line((IX0, 368, IX1, 368), fill=(255, 255, 255, 28), width=1)
+
+        ry = 384
+        pitch = min(94, (1350 - 384) // max(1, len(slice_rows)))
+        for idx_r, srow in enumerate(slice_rows):
+            rk = int(srow["rank"])
+            if idx_r % 2 == 0:
+                d.rounded_rectangle((IX0 - 12, ry + 2, IX1 + 12, ry + pitch - 6), radius=10, fill=(16, 24, 38, 185))
+            zone_col = None
+            if rk <= 4:
+                zone_col = (16, 185, 129, 255)
+            elif rk <= 6:
+                zone_col = (56, 189, 248, 255)
+            elif total_teams >= 14 and rk > total_teams - 3:
+                zone_col = (239, 68, 68, 255)
+            if zone_col:
+                d.rounded_rectangle((IX0 - 12, ry + 10, IX0 - 6, ry + pitch - 14), radius=3, fill=zone_col)
+
+            rk_col = zone_col if zone_col else (188, 200, 216, 255)
+            d.text((IX0 + 2, ry + (pitch - 28) // 2), str(rk), font=load_font("black", 26), fill=rk_col)
+
+            cim = crest_imgs.get(str(rk))
+            if cim:
+                crd = _paste_bright_crest_yt(crd, cim, IX0 + 76, ry + pitch // 2 - 2, 36)
+                d = ImageDraw.Draw(crd)
+
+            d.text((IX0 + 114, ry + (pitch - 28) // 2), str(srow["name"])[:19], font=load_font("black" if rk <= 4 else "bold", 27), fill=(248, 250, 252, 255))
+            for val, cx, col, fnt in (
+                (srow["played"], 705, (186, 200, 216, 255), load_font("medium", 25)),
+                (srow["gd"], 810, (56, 189, 248, 255) if str(srow["gd"]).startswith("+") else (196, 208, 222, 255), load_font("semibold", 25)),
+                (srow["points"], 924, (248, 250, 252, 255), load_font("black", 28)),
+            ):
+                vb = d.textbbox((0, 0), str(val), font=fnt)
+                d.text((cx - (vb[2] - vb[0]) // 2, ry + (pitch - 28) // 2), str(val), font=fnt, fill=col)
+            ry += pitch
+
+        bar_y0, bar_y1 = 1410, 1470
+        d.rectangle((X0, bar_y0, X1, bar_y1), fill=(15, 22, 34, 242))
+        d.rectangle((X0, bar_y0, X0 + 188, bar_y1), fill=(*accent, 255))
+        d.text((X0 + 22, bar_y0 + 16), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
+        d.text((X0 + 210, bar_y0 + 17), f"STANDINGS  |  {league}", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+
+        crd_path = Path(f"matchwire_tbl_hud_{idx_b}_card.png")
+        crd.save(crd_path)
+        return {"kind": "match_panel", "frame": frm_path, "card": crd_path}
+
+    huds: list[dict] = []
+    top_slice = rows[:10]
+    huds.append(_draw_table_beat(top_slice, "POINTS TABLE (TOP 10)", f"{league} • TABLE", 0, len(rows)))
+
+    if len(rows) > 10:
+        bot_slice = rows[10:20]
+        huds.append(_draw_table_beat(bot_slice, f"STANDINGS (11 - {rows[-1]['rank']})", "PART 02 / 03", 1, len(rows)))
+    else:
+        # Show latest matchday scores if <= 10 teams
+        frm1 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        _draw_masthead(ImageDraw.Draw(frm1), "PART 02 / 03", accent)
+        frm1_path = Path("matchwire_tbl_hud_1_frame.png")
+        frm1.save(frm1_path)
+        crd1 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        d1 = ImageDraw.Draw(crd1)
+        d1.rounded_rectangle((X0, 214, X1, 1370), radius=20, fill=(10, 15, 24, 242), outline=(255, 255, 255, 42), width=1)
+        _draw_tracked_text(d1, (IX0, 250), f"{league}  •  TODAY'S RESULTS", load_font("condensed", 25), (*accent, 255), tracking=2)
+        sy = 330
+        for res in results[:8]:
+            d1.rounded_rectangle((IX0, sy, IX1, sy + 96), radius=12, fill=(17, 24, 36, 230), outline=(255, 255, 255, 24), width=1)
+            d1.text((IX0 + 28, sy + 30), res[:36], font=load_font("bold", 30), fill=(246, 248, 251, 255))
+            sy += 116
+        crd1_path = Path("matchwire_tbl_hud_1_card.png")
+        crd1.save(crd1_path)
+        huds.append({"kind": "match_panel", "frame": frm1_path, "card": crd1_path})
+
+    # Beat 2: Official Matchwire Outro
+    hud2 = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    d2 = ImageDraw.Draw(hud2)
+    d2.rectangle((0, 0, WIDTH, 5), fill=(255, 255, 255, 38))
+    if LOGO_PATH.exists():
+        logo_img = Image.open(LOGO_PATH).convert("RGBA").resize((480, 480), Image.Resampling.LANCZOS)
+        badge_glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+        ImageDraw.Draw(badge_glow).ellipse((CX - 250, 200, CX + 250, 700), fill=(*accent, 52))
+        badge_glow = badge_glow.filter(ImageFilter.GaussianBlur(60))
+        hud2 = Image.alpha_composite(hud2, badge_glow)
+        hud2.alpha_composite(logo_img, (CX - 240, 210))
+        d2 = ImageDraw.Draw(hud2)
+        outro_top = 755
+    else:
+        outro_top = 735
+    d2.rounded_rectangle((76, outro_top, 1004, outro_top + 480), radius=14, fill=(10, 15, 24, 232), outline=(255, 255, 255, 36), width=1)
+    d2.rectangle((76, outro_top, 1004, outro_top + 4), fill=(*accent, 245))
+    k_txt = "FULL TABLE UPDATES"
+    kf = load_font("condensed", 23)
+    kw = sum((d2.textbbox((0, 0), c, font=kf)[2] - d2.textbbox((0, 0), c, font=kf)[0]) + 4 for c in k_txt) - 4
+    _draw_tracked_text(d2, (CX - kw // 2, outro_top + 46), k_txt, kf, (*accent, 255), tracking=4)
+    q_font, q_lines, q_step = _fit_text_block(d2, "Where does your club finish?", "black", (40, 34, 30), 780, 2)
+    qy = outro_top + 106
+    for ql in q_lines:
+        qb = d2.textbbox((0, 0), ql, font=q_font)
+        d2.text((CX - (qb[2] - qb[0]) // 2, qy), ql, font=q_font, fill=(246, 248, 251, 255))
+        qy += q_step
+    cta_txt = "Follow @matchwirenews"
+    cf = load_font("bold", 34)
+    cb = d2.textbbox((0, 0), cta_txt, font=cf)
+    d2.text((CX - (cb[2] - cb[0]) // 2, outro_top + 270), cta_txt, font=cf, fill=(246, 248, 251, 255))
+    sub_txt = "Instant full league tables & ratings after every matchday"
+    sf = load_font("medium", 24)
+    sb = d2.textbbox((0, 0), sub_txt, font=sf)
+    d2.text((CX - (sb[2] - sb[0]) // 2, outro_top + 332), sub_txt, font=sf, fill=(168, 182, 198, 255))
+
+    hud2_path = Path("matchwire_tbl_hud_2_outro.png")
+    hud2.save(hud2_path)
+    huds.append({"kind": "outro", "outro": hud2_path})
+
+    return beats, visuals, huds, accent
+
+
 def main():
     print("=================================")
     print("MATCHWIRE STUDIO BROADCAST v5")
     print("=================================")
+
+    if "--table-file" in sys.argv:
+        idx = sys.argv.index("--table-file")
+        if idx + 1 >= len(sys.argv):
+            raise RuntimeError("Missing table file path")
+        table_file = Path(sys.argv[idx + 1])
+        table_pkg = json.loads(table_file.read_text())
+        beats, visuals, huds, accent = _build_full_table_package(table_pkg)
+        print(f"📊 Full Standings Short: {table_pkg.get('league')} ({table_pkg.get('date_label')})")
+        voiceover = generate_voiceover(beats)
+        if voiceover:
+            print(f"🎙️ Sports anchor voiceover ready ({sum(voiceover['durations']):.1f}s across {len(beats)} beats)")
+        print(f"🎬 Rendering Matchwire Table Short (1080x1920 @ {FPS}fps)...")
+        total_dur = create_video(visuals, huds, accent, voiceover)
+        print(f"✅ Matchwire Short ready: {OUTPUT} ({total_dur:.1f}s)")
+        return
 
     if "--match-file" in sys.argv:
         idx = sys.argv.index("--match-file")

@@ -58,6 +58,8 @@ youtube_seen_titles.json
 youtube_seen_events.json
 match_seen.json
 matchwire_match.json
+matchwire_table.json
+promo_multilang/
 test_match.json
 
 # Backup Google OAuth tokens

@@ -27,10 +27,20 @@ BIG_LEAGUES: tuple[tuple[str, str, int], ...] = (
     ("ger.1", "BUNDESLIGA", 3),
     ("fra.1", "LIGUE 1", 3),
     ("fifa.world", "WORLD CUP", 3),
+    ("fifa.friendly", "INTERNATIONAL FRIENDLY", 3),
+    ("fifa.worldq.uefa", "WORLD CUP QUALIFIERS", 3),
+    ("fifa.worldq.conmebol", "WORLD CUP QUALIFIERS", 3),
+    ("fifa.worldq.afc", "WORLD CUP QUALIFIERS", 3),
+    ("fifa.worldq.caf", "WORLD CUP QUALIFIERS", 3),
+    ("fifa.worldq.concacaf", "WORLD CUP QUALIFIERS", 2),
+    ("fifa.worldq.ofc", "WORLD CUP QUALIFIERS", 2),
     ("uefa.euro", "UEFA EURO", 3),
     ("conmebol.america", "COPA AMERICA", 3),
     ("uefa.europa", "EUROPA LEAGUE", 3),
     ("uefa.nations", "NATIONS LEAGUE", 3),
+    ("afc.cup", "ASIAN CUP", 2),
+    ("concacaf.nations.league", "CONCACAF NATIONS", 2),
+    ("concacaf.gold", "GOLD CUP", 2),
     ("fifa.cwc", "CLUB WORLD CUP", 3),
     ("eng.fa", "FA CUP", 3),
     ("afc.champions", "AFC CHAMPIONS LEAGUE", 3),
@@ -74,6 +84,9 @@ MARQUEE_TEAMS = {
     "liverpool", "chelsea", "manchester united", "man utd", "tottenham hotspur",
     "bayern munich", "paris saint-germain", "inter milan", "ac milan", "juventus",
     "atletico madrid", "borussia dortmund",
+    "argentina", "brazil", "france", "portugal", "spain", "england",
+    "germany", "netherlands", "italy", "croatia", "uruguay", "colombia",
+    "morocco", "japan", "south korea",
 }
 
 FONT_BLACK = "/usr/share/fonts/truetype/noto/NotoSans-Black.ttf"
@@ -1378,5 +1391,256 @@ def send_halftime_to_telegram(
             lines.append(f"• {s['label']}: <b>{s['home']}</b> vs <b>{s['away']}</b>")
     if youtube_url:
         lines.extend(["", f"🎬 <a href=\"{youtube_url}\">Watch Half-Time Stats Short on YouTube</a>"])
+    lines.extend(["", "📲 @matchwirenews"])
+    return send_telegram_photo(card_path, "\n".join(lines), bot_token, chat_id)
+
+
+def _is_standings_league(league_slug: str) -> bool:
+    cup_tokens = (
+        "champions", "europa", "cup", "fa", "pokal", "coppa", "coupe",
+        "copa", "world", "euro", "afcon", "nations", "friendly", "trophy",
+    )
+    return not any(tok in league_slug for tok in cup_tokens)
+
+
+def fetch_completed_matchday_tables(max_age_hours: float = 24.0) -> list[dict]:
+    """Return full league standings ONLY for leagues where ALL fixtures on a matchday date have finished."""
+    now = datetime.now(timezone.utc)
+    ready: list[dict] = []
+
+    def _check_league(item):
+        slug, league_name, prio = item
+        if not _is_standings_league(slug):
+            return None
+        events = _collect_league_events(slug, include_yesterday=True)
+        if not events:
+            return None
+
+        by_day: dict[str, dict] = {}
+        seen_eids: set[str] = set()
+        for ev in events:
+            eid = str(ev.get("id") or "")
+            if not eid or eid in seen_eids:
+                continue
+            seen_eids.add(eid)
+            raw_date = ev.get("date") or ""
+            try:
+                dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+            except Exception:
+                continue
+            day_key = dt.strftime("%Y-%m-%d")
+            bucket = by_day.setdefault(day_key, {"finished": [], "pending": 0, "latest_dt": dt})
+            if dt > bucket["latest_dt"]:
+                bucket["latest_dt"] = dt
+
+            st_obj = (ev.get("status") or {}).get("type") or {}
+            state = st_obj.get("state", "")
+            desc = f"{st_obj.get('description', '')} {st_obj.get('name', '')}".lower()
+            if any(w in desc for w in ("cancel", "postpon", "abandon")):
+                continue
+            if state == "post":
+                comp = (ev.get("competitions") or [{}])[0]
+                comps = comp.get("competitors") or []
+                h = next((c for c in comps if c.get("homeAway") == "home"), comps[0] if comps else {})
+                a = next((c for c in comps if c.get("homeAway") == "away"), comps[1] if len(comps) > 1 else {})
+                hn = ((h.get("team") or {}).get("shortDisplayName") or "HOM")[:12]
+                an = ((a.get("team") or {}).get("shortDisplayName") or "AWY")[:12]
+                bucket["finished"].append(f"{hn} {h.get('score', 0)}-{a.get('score', 0)} {an}")
+            elif state in ("pre", "in"):
+                bucket["pending"] += 1
+
+        # Pick newest day where >=1 match finished, ALL scheduled/live matches that day are done, within 24h
+        for day_key in sorted(by_day.keys(), reverse=True):
+            b = by_day[day_key]
+            age_h = (now - b["latest_dt"]).total_seconds() / 3600.0
+            if b["finished"] and b["pending"] == 0 and 0 <= age_h <= max_age_hours:
+                try:
+                    st = _get_json(f"https://site.api.espn.com/apis/v2/sports/soccer/{slug}/standings")
+                    entries = ((st.get("children") or [{}])[0].get("standings") or {}).get("entries", [])
+                except Exception:
+                    return None
+                if not entries:
+                    return None
+                table = []
+                for idx, e in enumerate(entries[:20], start=1):
+                    t = e.get("team") or {}
+                    sd = {s.get("name"): s.get("displayValue") for s in e.get("stats", [])}
+                    sv = {s.get("name"): s.get("value") for s in e.get("stats", []) if s.get("value") is not None}
+                    tid = str(t.get("id") or "")
+                    table.append({
+                        "rank": int(sv.get("rank") or idx) or idx,
+                        "id": tid,
+                        "name": t.get("shortDisplayName") or t.get("displayName") or "",
+                        "abbr": (t.get("abbreviation") or "")[:4],
+                        "played": str(sd.get("gamesPlayed") or "0"),
+                        "wins": str(sd.get("wins") or "0"),
+                        "draws": str(sd.get("ties") or "0"),
+                        "losses": str(sd.get("losses") or "0"),
+                        "gd": str(sd.get("pointDifferential") or "0"),
+                        "points": str(int(sv.get("points") or 0)),
+                        "logo": ((t.get("logos") or [{}])[0].get("href")) or (espn_crest_url(tid) if tid else ""),
+                    })
+                table.sort(key=lambda r: r["rank"])
+                return {
+                    "uid": f"daytbl:{slug}:{day_key}",
+                    "league_slug": slug,
+                    "league": league_name,
+                    "date_label": day_key,
+                    "match_count": len(b["finished"]),
+                    "matches_summary": b["finished"][:8],
+                    "table": table,
+                    "priority": prio,
+                }
+        return None
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        for fut in as_completed([pool.submit(_check_league, item) for item in BIG_LEAGUES]):
+            try:
+                res = fut.result()
+                if res:
+                    ready.append(res)
+            except Exception:
+                pass
+
+    ready.sort(key=lambda x: (x["priority"], x["date_label"], x["match_count"]), reverse=True)
+    return ready
+
+
+def render_full_standings_telegram_card(table_pkg: dict, out_path: Path = Path("matchwire_tg_table.png")) -> Path:
+    """Render a full 1152x1536 (3:4) League Points Table card at the end of a matchday."""
+    W, H = 1152, 1536
+    img = Image.new("RGBA", (W, H), (8, 12, 19, 255))
+
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((140, -140, 1012, 560), fill=(16, 185, 129, 42))
+    gd.ellipse((140, 960, 1012, 1580), fill=(37, 99, 235, 32))
+    glow = glow.filter(ImageFilter.GaussianBlur(70))
+    img = Image.alpha_composite(img, glow)
+    d = ImageDraw.Draw(img)
+
+    d.rectangle((0, 0, W, 6), fill=(16, 185, 129, 255))
+    d.rectangle((54, 38, 68, 52), fill=(220, 38, 38, 255))
+    d.text((84, 30), "MATCHWIRE", font=_font(FONT_BLACK, 26), fill=(246, 248, 251, 255))
+
+    lg_txt = f"{table_pkg['league']}  •  FULL STANDINGS"
+    lf = _font(FONT_COND, 21)
+    lb = d.textbbox((0, 0), lg_txt, font=lf)
+    lw = lb[2] - lb[0]
+    d.rounded_rectangle((W - 54 - lw - 32, 26, W - 54, 66), radius=8, fill=(14, 21, 33, 235), outline=(16, 185, 129, 175), width=1)
+    d.text((W - 54 - lw - 16, 35), lg_txt, font=lf, fill=(16, 185, 129, 255))
+
+    # Main Table Box (y=86..1452)
+    X0, X1 = 44, W - 44
+    d.rounded_rectangle((X0, 86, X1, 1452), radius=20, fill=(12, 18, 29, 238), outline=(255, 255, 255, 40), width=1)
+    d.rectangle((X0, 86, X1, 91), fill=(16, 185, 129, 255))
+
+    sub_txt = f"MATCHDAY COMPLETE ({table_pkg['date_label']}  •  {table_pkg['match_count']} MATCH{'ES' if table_pkg['match_count'] != 1 else ''})"
+    d.text((X0 + 28, 108), sub_txt, font=_font(FONT_COND, 20), fill=(16, 185, 129, 255))
+
+    # Columns header (y=144)
+    hdr_f = _font(FONT_COND, 18)
+    d.text((X0 + 28, 144), "#", font=hdr_f, fill=(142, 158, 178, 255))
+    d.text((X0 + 112, 144), "CLUB", font=hdr_f, fill=(142, 158, 178, 255))
+    for lbl, cx in (("P", 650), ("W", 726), ("D", 796), ("L", 866), ("GD", 944), ("PTS", 1044)):
+        hb = d.textbbox((0, 0), lbl, font=hdr_f)
+        d.text((cx - (hb[2] - hb[0]) // 2, 144), lbl, font=hdr_f, fill=(142, 158, 178, 255))
+    d.line((X0 + 24, 174, X1 - 24, 174), fill=(255, 255, 255, 28), width=1)
+
+    rows = (table_pkg.get("table") or [])[:20]
+    n_rows = max(1, len(rows))
+    row_h = min(64, (1436 - 182) // n_rows)
+    crest_sz = max(24, min(32, row_h - 18))
+
+    # Parallel download all crests quickly before compositing
+    crest_map: dict[str, Path | None] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = {
+            pool.submit(download_crest, r.get("logo") or "", Path(f"matchwire_fulltbl_{r['rank']}.png")): r["rank"]
+            for r in rows
+        }
+        for fut, rk in futs.items():
+            try:
+                crest_map[str(rk)] = fut.result()
+            except Exception:
+                crest_map[str(rk)] = None
+
+    ry = 184
+    for idx_r, row in enumerate(rows):
+        if idx_r > 0:
+            d.line((X0 + 24, ry - 2, X1 - 24, ry - 2), fill=(255, 255, 255, 16), width=1)
+        rk = int(row["rank"])
+        if idx_r % 2 == 0:
+            d.rounded_rectangle((X0 + 14, ry + 1, X1 - 14, ry + row_h - 3), radius=7, fill=(16, 24, 38, 165))
+
+        # Zone bar (UCL Top 4 / Europa 5-6 / Relegation bottom 3)
+        bar_col = None
+        if rk <= 4:
+            bar_col = (16, 185, 129, 255)
+        elif rk <= 6:
+            bar_col = (56, 189, 248, 255)
+        elif n_rows >= 14 and rk > n_rows - 3:
+            bar_col = (239, 68, 68, 255)
+        if bar_col:
+            d.rounded_rectangle((X0 + 14, ry + 7, X0 + 20, ry + row_h - 9), radius=2, fill=bar_col)
+
+        rk_col = bar_col if bar_col else (188, 200, 216, 255)
+        d.text((X0 + 30, ry + (row_h - 22) // 2), str(rk), font=_font(FONT_BLACK, 20), fill=rk_col)
+
+        tc = crest_map.get(str(rk))
+        if tc and tc.exists():
+            img = _paste_bright_crest(img, tc, X0 + 82, ry + row_h // 2, crest_sz)
+            d = ImageDraw.Draw(img)
+
+        d.text((X0 + 112, ry + (row_h - 23) // 2), str(row["name"])[:22], font=_font(FONT_BLACK if rk <= 4 else FONT_BOLD, 21), fill=(246, 249, 252, 255))
+
+        stat_f = _font(FONT_MED, 20)
+        pts_f = _font(FONT_BLACK, 22)
+        ty_num = ry + (row_h - 22) // 2
+        for val, cx, col, fnt in (
+            (row["played"], 650, (190, 204, 220, 255), stat_f),
+            (row["wins"], 726, (190, 204, 220, 255), stat_f),
+            (row["draws"], 796, (190, 204, 220, 255), stat_f),
+            (row["losses"], 866, (190, 204, 220, 255), stat_f),
+            (row["gd"], 944, (56, 189, 248, 255) if str(row["gd"]).startswith("+") else (200, 210, 224, 255), stat_f),
+            (row["points"], 1044, (248, 250, 252, 255), pts_f),
+        ):
+            vb = d.textbbox((0, 0), str(val), font=fnt)
+            d.text((cx - (vb[2] - vb[0]) // 2, ty_num), str(val), font=fnt, fill=col)
+
+        ry += row_h
+
+    # Footer
+    d.text((54, 1478), "MATCHWIRE", font=_font(FONT_BLACK, 24), fill=(220, 228, 238, 255))
+    cb = d.textbbox((0, 0), "@matchwirenews", font=_font(FONT_BOLD, 24))
+    d.text((W - 54 - (cb[2] - cb[0]), 1476), "@matchwirenews", font=_font(FONT_BOLD, 24), fill=(16, 185, 129, 255))
+
+    img.convert("RGB").save(out_path, "PNG")
+    return out_path
+
+
+def send_table_to_telegram(
+    table_pkg: dict,
+    card_path: Path,
+    bot_token: str,
+    chat_id: str = "@matchwirenews",
+    youtube_url: str | None = None,
+) -> bool:
+    """Send end-of-day Full League Standings card + caption to Telegram."""
+    if not bot_token or not card_path.exists():
+        return False
+    rows = table_pkg.get("table") or []
+    top3 = "  •  ".join(f"#{r['rank']} {r['name']} ({r['points']}pts)" for r in rows[:3])
+    lines = [
+        f"📊 <b>{table_pkg['league']} — UPDATED POINTS TABLE</b>",
+        f"All {table_pkg['match_count']} match{'es' if table_pkg['match_count'] != 1 else ''} completed ({table_pkg['date_label']})",
+        "",
+    ]
+    if table_pkg.get("matches_summary"):
+        lines.append("⚽ " + "  |  ".join(table_pkg["matches_summary"][:4]))
+    if top3:
+        lines.extend(["", f"🏆 <b>Top 3:</b> {top3}"])
+    if youtube_url:
+        lines.extend(["", f"🎬 <a href=\"{youtube_url}\">Watch Full Table Recap Short on YouTube</a>"])
     lines.extend(["", "📲 @matchwirenews"])
     return send_telegram_photo(card_path, "\n".join(lines), bot_token, chat_id)
