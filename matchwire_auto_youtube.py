@@ -486,11 +486,11 @@ def process_live_match_updates(max_ht_yt_per_run: int = 2) -> None:
         _save_json_list(MATCH_SEEN_FILE, seen_matches[-400:])
 
 
-def process_finished_matches(max_tg_per_run: int = 8, max_yt_per_run: int = 3) -> None:
+def process_finished_matches(max_tg_per_run: int = 16, max_yt_per_run: int = 4) -> None:
     """Fetch all global finished matches, send Matchwire Telegram cards, and upload top recap Shorts."""
     seen_matches = _load_json_list(MATCH_SEEN_FILE)
     try:
-        matches = fetch_recent_finished_matches(max_age_hours=18.0)
+        matches = fetch_recent_finished_matches(max_age_hours=24.0)
     except Exception as exc:
         log(f"⚠️ Match stats poll failed: {exc}")
         return

@@ -40,7 +40,15 @@ LOGO_PATH = Path(__file__).resolve().parent / "assets" / "matchwire_logo.png"
 FEEDS = [
     ("BBC Sport", "https://feeds.bbci.co.uk/sport/football/rss.xml"),
     ("ESPN", "https://www.espn.com/espn/rss/soccer/news"),
+    ("Sky Sports Football", "https://www.skysports.com/rss/12040"),
     ("The Guardian", "https://www.theguardian.com/football/rss"),
+    ("90min", "https://www.90min.com/posts.rss"),
+    ("Football Italia", "https://football-italia.net/feed/"),
+    ("Football Espana", "https://www.football-espana.net/feed"),
+    ("Bulinews", "https://bulinews.com/rss.xml"),
+    ("TalkSport Football", "https://talksport.com/football/feed/"),
+    ("Football365", "https://www.football365.com/feed"),
+    ("SoccerNews", "https://www.soccernews.com/feed"),
 ]
 
 BROWSER_HEADERS = {

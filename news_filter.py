@@ -108,6 +108,10 @@ TOP_COMPETITIONS = (
     "champions league",
     "europa league",
     "conference league",
+    "afc champions",
+    "saudi pro league",
+    "copa libertadores",
+    "mls",
     "world cup",
     "euros",
     "euro 2024",
@@ -150,22 +154,52 @@ MAJOR_CLUBS = (
     "bayern munich",
     "borussia dortmund",
     "dortmund",
+    "bayer leverkusen",
+    "leverkusen",
+    "rb leipzig",
     "psg",
     "paris saint-germain",
     "juventus",
     "inter milan",
     "ac milan",
     "napoli",
+    "as roma",
+    "roma",
+    "atalanta",
+    "lazio",
+    "fiorentina",
+    "monaco",
+    "marseille",
+    "lyon",
+    "benfica",
+    "sporting",
+    "porto",
+    "ajax",
+    "psv",
+    "galatasaray",
+    "fenerbahce",
     "al-nassr",
     "al nassr",
+    "al-hilal",
     "al hilal",
+    "al-ittihad",
+    "al ittihad",
+    "al-ahli",
+    "al ahli",
     "inter miami",
     "argentina",
     "brazil",
     "portugal",
+    "england",
+    "france",
+    "spain",
+    "germany",
+    "italy",
 )
 
 MAJOR_FIGURES = (
+    "fabrizio romano",
+    "here we go",
     "mbappe",
     "haaland",
     "salah",
@@ -190,6 +224,22 @@ MAJOR_FIGURES = (
     "lewandowski",
     "balde",
     "pulisic",
+    "osimhen",
+    "kvaratskhelia",
+    "lautaro",
+    "dybala",
+    "rodrygo",
+    "valverde",
+    "camavinga",
+    "nico williams",
+    "olmo",
+    "saliba",
+    "marmoush",
+    "mane",
+    "benzema",
+    "kante",
+    "mahrez",
+    "mitrovic",
     "alexander-arnold",
     "trent",
     "rashford",
@@ -198,6 +248,7 @@ MAJOR_FIGURES = (
     "isak",
     "van dijk",
     "alisson",
+    "donnarumma",
     "courtois",
     "ter stegen",
     "modric",
@@ -217,6 +268,10 @@ MAJOR_FIGURES = (
     "klopp",
     "mourinho",
     "luis enrique",
+    "inzaghi",
+    "conte",
+    "kompany",
+    "emery",
     "rooney",
     "neymar",
     "richarlison",
@@ -227,6 +282,12 @@ MAJOR_FIGURES = (
 )
 
 HARD_NEWS_SIGNALS = (
+    "here we go",
+    "fabrizio romano",
+    "personal terms",
+    "medical",
+    "release clause",
+    "done deal",
     "official",
     "confirmed",
     "confirms",
@@ -262,6 +323,8 @@ HARD_NEWS_SIGNALS = (
     "move",
     "agrees",
     "agree",
+    "transfer",
+    "bid",
     "scores",
     "scored",
     "record",
@@ -296,8 +359,14 @@ HARD_NEWS_SIGNALS = (
 SOURCE_BONUS = {
     "BBC Sport": 2,
     "Sky Sports Football": 2,
-    "ESPN": 1,
+    "ESPN": 2,
     "The Guardian": 1,
+    "90min": 2,
+    "Football Italia": 2,
+    "Football Espana": 2,
+    "Bulinews": 1,
+    "TalkSport Football": 1,
+    "Football365": 1,
     "SoccerNews": 0,
 }
 
@@ -465,14 +534,14 @@ def evaluate_main_football_news(
         "euro 202",
         "uefa euro",
     )
-    pinnacle_hits = sum(1 for c in pinnacle_comps if _contains_phrase(title_lower, c))
+    pinnacle_hits = sum(1 for c in pinnacle_comps if _contains_phrase(text, c))
     comp_hits = sum(1 for c in TOP_COMPETITIONS if _contains_phrase(text, c))
-    club_hits = sum(1 for c in MAJOR_CLUBS if _contains_phrase(title_lower, c))
-    figure_hits = sum(1 for f in MAJOR_FIGURES if _contains_phrase(title_lower, f))
+    club_hits = sum(1 for c in MAJOR_CLUBS if _contains_phrase(text, c))
+    figure_hits = sum(1 for f in MAJOR_FIGURES if _contains_phrase(text, f))
     signal_hits = sum(1 for s in HARD_NEWS_SIGNALS if _contains_phrase(text, s))
 
-    if pinnacle_hits == 0 and club_hits == 0 and figure_hits == 0:
-        return False, 0, "Not a Raf-Talks-tier big club, star, or major competition"
+    if pinnacle_hits == 0 and club_hits == 0 and figure_hits == 0 and not (comp_hits > 0 and signal_hits > 0):
+        return False, 0, "Not a major club, star, competition, or transfer/breaking football story"
 
     score = 2
     score += min(comp_hits, 2) * 4

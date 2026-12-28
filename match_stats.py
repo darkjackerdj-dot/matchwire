@@ -33,6 +33,15 @@ BIG_LEAGUES: tuple[tuple[str, str, int], ...] = (
     ("uefa.nations", "NATIONS LEAGUE", 3),
     ("fifa.cwc", "CLUB WORLD CUP", 3),
     ("eng.fa", "FA CUP", 3),
+    ("afc.champions", "AFC CHAMPIONS LEAGUE", 3),
+    ("ksa.1", "SAUDI PRO LEAGUE", 3),
+    ("uefa.super_cup", "UEFA SUPER CUP", 3),
+    ("conmebol.libertadores", "COPA LIBERTADORES", 2),
+    ("conmebol.sudamericana", "COPA SUDAMERICANA", 2),
+    ("concacaf.champions", "CONCACAF CHAMPIONS", 2),
+    ("caf.champions", "CAF CHAMPIONS LEAGUE", 2),
+    ("caf.confederation", "CAF CONFEDERATION CUP", 1),
+    ("ksa.kings.cup", "KING'S CUP", 2),
     ("eng.league_cup", "CARABAO CUP", 2),
     ("esp.copa_del_rey", "COPA DEL REY", 2),
     ("ita.coppa_italia", "COPPA ITALIA", 2),
@@ -40,21 +49,32 @@ BIG_LEAGUES: tuple[tuple[str, str, int], ...] = (
     ("fra.coupe_de_france", "COUPE DE FRANCE", 2),
     ("uefa.europa.conf", "CONFERENCE LEAGUE", 2),
     ("caf.nations", "AFCON", 2),
-    ("ksa.1", "SAUDI PRO LEAGUE", 2),
     ("usa.1", "MLS", 2),
     ("ned.1", "EREDIVISIE", 2),
     ("por.1", "PRIMEIRA LIGA", 2),
     ("bra.1", "BRASILEIRAO", 2),
     ("arg.1", "LIGA PROFESIONAL", 2),
+    ("arg.copa", "COPA ARGENTINA", 1),
     ("eng.2", "CHAMPIONSHIP", 1),
+    ("eng.trophy", "EFL TROPHY", 1),
     ("esp.2", "LALIGA 2", 1),
     ("tur.1", "SUPER LIG", 1),
     ("sco.1", "SCOTTISH PREMIERSHIP", 1),
     ("bel.1", "BELGIAN PRO LEAGUE", 1),
     ("mex.1", "LIGA MX", 1),
+    ("jpn.1", "J1 LEAGUE", 1),
+    ("aus.1", "A-LEAGUE", 1),
+    ("chn.1", "CHINESE SUPER LEAGUE", 1),
 )
 
-MARQUEE_TEAMS = {"al nassr", "al hilal", "inter miami", "inter miami cf"}
+MARQUEE_TEAMS = {
+    "al nassr", "al-nassr", "al hilal", "al-hilal", "al ittihad", "al ahli",
+    "inter miami", "inter miami cf",
+    "real madrid", "barcelona", "manchester city", "man city", "arsenal",
+    "liverpool", "chelsea", "manchester united", "man utd", "tottenham hotspur",
+    "bayern munich", "paris saint-germain", "inter milan", "ac milan", "juventus",
+    "atletico madrid", "borussia dortmund",
+}
 
 FONT_BLACK = "/usr/share/fonts/truetype/noto/NotoSans-Black.ttf"
 FONT_COND = "/usr/share/fonts/truetype/noto/NotoSans-CondensedBold.ttf"
@@ -165,6 +185,21 @@ def build_match_report(league_slug: str, league_name: str, event_id: str) -> dic
         return None
 
     comp = (summary.get("header") or {}).get("competitions", [{}])[0]
+    st_type_top = (comp.get("status") or {}).get("type") or {}
+    st_desc_top = f"{st_type_top.get('description', '')} {st_type_top.get('shortDetail', '')} {st_type_top.get('name', '')}".lower()
+    if any(w in st_desc_top for w in ("cancel", "postpon", "abandon", "suspend")):
+        return None
+
+    hdr_lg = (summary.get("header") or {}).get("league") or {}
+    actual_slug = str(hdr_lg.get("slug") or league_slug).lower()
+    actual_lg_name = str(hdr_lg.get("shortName") or hdr_lg.get("name") or league_name).upper()
+    if league_slug == "all":
+        league_slug = actual_slug
+        league_name = actual_lg_name
+    blocked_lg = ("women", "wsl", "nwsl", "u17", "u18", "u19", "u20", "u21", "u23", "youth", "ind.1", "indian super league")
+    if any(b in actual_slug or b in league_name.lower() for b in blocked_lg):
+        return None
+
     competitors = comp.get("competitors") or []
     if len(competitors) < 2:
         return None
@@ -524,8 +559,12 @@ def fetch_recent_finished_matches(max_age_hours: float = 18.0) -> list[dict]:
         out = []
         for ev in _collect_league_events(slug, include_yesterday=True):
             eid = str(ev.get("id", ""))
-            state = ((ev.get("status") or {}).get("type") or {}).get("state", "")
+            st_obj = (ev.get("status") or {}).get("type") or {}
+            state = st_obj.get("state", "")
             if state != "post":
+                continue
+            desc = f"{st_obj.get('description', '')} {st_obj.get('name', '')}".lower()
+            if any(w in desc for w in ("cancel", "postpon", "abandon")):
                 continue
             raw_date = ev.get("date") or ""
             if raw_date:
@@ -535,11 +574,14 @@ def fetch_recent_finished_matches(max_age_hours: float = 18.0) -> list[dict]:
                         continue
                 except Exception:
                     pass
-            out.append((prio, raw_date, slug, league_name, eid))
+            ev_name_low = f"{ev.get('name', '')} {ev.get('shortName', '')}".lower()
+            eff_prio = 4 if any(mt in ev_name_low for mt in MARQUEE_TEAMS) else prio
+            out.append((eff_prio, raw_date, slug, league_name, eid))
         return out
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        futs = [pool.submit(_scan, item) for item in BIG_LEAGUES]
+    scan_list = list(BIG_LEAGUES) + [("all", "GLOBAL FOOTBALL", 1)]
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futs = [pool.submit(_scan, item) for item in scan_list]
         for fut in as_completed(futs):
             try:
                 candidates.extend(fut.result())
@@ -575,8 +617,9 @@ def fetch_live_match_updates() -> dict:
                 out.append((slug, league_name, eid))
         return out
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        for fut in as_completed([pool.submit(_scan_live, item) for item in BIG_LEAGUES]):
+    scan_list = list(BIG_LEAGUES) + [("all", "GLOBAL FOOTBALL", 1)]
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for fut in as_completed([pool.submit(_scan_live, item) for item in scan_list]):
             try:
                 live_refs.extend(fut.result())
             except Exception:

@@ -8,29 +8,45 @@ const SOURCES = [
     url: "https://www.espn.com/espn/rss/soccer/news",
   },
   {
+    name: "Sky Sports Football",
+    url: "https://www.skysports.com/rss/12040",
+  },
+  {
     name: "The Guardian",
     url: "https://www.theguardian.com/football/rss",
+  },
+  {
+    name: "90min",
+    url: "https://www.90min.com/posts.rss",
+  },
+  {
+    name: "Football Italia",
+    url: "https://football-italia.net/feed/",
+  },
+  {
+    name: "Football Espana",
+    url: "https://www.football-espana.net/feed",
+  },
+  {
+    name: "Bulinews",
+    url: "https://bulinews.com/rss.xml",
+  },
+  {
+    name: "TalkSport Football",
+    url: "https://talksport.com/football/feed/",
+  },
+  {
+    name: "Football365",
+    url: "https://www.football365.com/feed",
   },
   {
     name: "SoccerNews",
     url: "https://www.soccernews.com/feed",
   },
-  {
-    name: "NYT Soccer",
-    url: "https://rss.nytimes.com/services/xml/rss/nyt/Soccer.xml",
-  },
-  {
-    name: "The Hindu Football",
-    url: "https://www.thehindu.com/sport/football/feeder/default.rss",
-  },
-  {
-    name: "Sky Sports Football",
-    url: "https://www.skysports.com/rss/12040",
-  },
 ];
 
 const MAX_ARTICLES_PER_SOURCE = 20;
-const MAX_SEND_PER_RUN = 10;
+const MAX_SEND_PER_RUN = 12;
 
 const CHANNEL_USERNAME = "@matchwirenews";
 const CHANNEL_URL = "https://t.me/matchwirenews";
@@ -139,13 +155,52 @@ const RAF_TALKS_ENTITIES = [
   "napoli",
   "borussia dortmund",
   "dortmund",
+  "bayer leverkusen",
+  "leverkusen",
+  "rb leipzig",
+  "as roma",
+  "roma",
+  "atalanta",
+  "lazio",
+  "fiorentina",
+  "monaco",
+  "marseille",
+  "lyon",
+  "benfica",
+  "sporting",
+  "porto",
+  "ajax",
+  "psv",
+  "galatasaray",
+  "fenerbahce",
   "al nassr",
   "al-nassr",
   "al hilal",
+  "al-hilal",
+  "al ittihad",
+  "al-ittihad",
+  "al ahli",
+  "al-ahli",
+  "saudi pro league",
+  "afc champions",
   "inter miami",
+  "copa libertadores",
+  "premier league",
+  "la liga",
+  "serie a",
+  "bundesliga",
+  "ligue 1",
+  "mls",
+  "fabrizio romano",
+  "here we go",
   "argentina",
   "brazil",
   "portugal",
+  "england",
+  "france",
+  "spain",
+  "germany",
+  "italy",
   "messi",
   "ronaldo",
   "cristiano",
@@ -179,8 +234,25 @@ const RAF_TALKS_ENTITIES = [
   "fernandes",
   "balde",
   "pulisic",
+  "osimhen",
+  "kvaratskhelia",
+  "lautaro",
+  "dybala",
+  "rodrygo",
+  "valverde",
+  "camavinga",
+  "nico williams",
+  "olmo",
+  "saliba",
+  "marmoush",
+  "mane",
+  "benzema",
+  "kante",
+  "mahrez",
+  "mitrovic",
   "van dijk",
   "alisson",
+  "donnarumma",
   "courtois",
   "ter stegen",
   "modric",
@@ -199,7 +271,48 @@ const RAF_TALKS_ENTITIES = [
   "klopp",
   "mourinho",
   "luis enrique",
+  "inzaghi",
+  "conte",
+  "kompany",
+  "emery",
   "rooney",
+];
+
+const TRANSFER_OR_BREAKING_SIGNALS = [
+  "here we go",
+  "fabrizio romano",
+  "deal agreed",
+  "done deal",
+  "personal terms",
+  "medical",
+  "release clause",
+  "official",
+  "confirmed",
+  "confirms",
+  "announces",
+  "announced",
+  "signs",
+  "signed",
+  "signing",
+  "joins",
+  "joined",
+  "transfer",
+  "contract",
+  "extension",
+  "sacked",
+  "appointed",
+  "injured",
+  "injury",
+  "ruled out",
+  "suspended",
+  "ban",
+  "beats",
+  "defeats",
+  "wins",
+  "hat-trick",
+  "title",
+  "trophy",
+  "qualified",
 ];
 
 function escapeRegExp(str) {
@@ -252,6 +365,9 @@ function extractTag(block, tag) {
 
 function isRumour(title) {
   const text = normalize(title);
+  if (/(?:here we go|deal agreed|done deal|confirmed|official|signed|medical)/i.test(text)) {
+    return false;
+  }
   return RUMOUR_WORDS.some((word) => text.includes(word));
 }
 
@@ -272,19 +388,22 @@ function isGoodNews(title, link = "", summary = "") {
     return false;
   }
 
-  // Reject lower-tier / youth / women's / TV-guide / trivia / filler fluff
+  // Reject lower-tier / youth / women's / TV-guide / betting / quiz fluff
   if (LOW_VALUE_WORDS.some((word) => hasPhrase(fullText, word))) {
     return false;
   }
-  if (/\b(?:u18|u19|u21|u23|women's|indian football|indian super league|aiff|isl|championship|league one|league two|scottish|south africa|usmnt)\b/.test(fullText)) {
+  if (/\b(?:u17|u18|u19|u20|u21|u23|women's|indian football|indian super league|aiff|isl)\b/.test(fullText)) {
     return false;
   }
   if (/history\?$/.test(text)) {
     return false;
   }
 
-  // Require at least one Raf-Talks-tier major club, superstar, manager, or pinnacle competition in headline
-  return RAF_TALKS_ENTITIES.some((entity) => hasPhrase(text, entity));
+  // Allow any genuine major club, star, league, or Fabrizio-Romano-style transfer/breaking football story
+  if (RAF_TALKS_ENTITIES.some((entity) => hasPhrase(fullText, entity))) {
+    return true;
+  }
+  return TRANSFER_OR_BREAKING_SIGNALS.some((sig) => hasPhrase(text, sig));
 }
 
 function hashString(text) {
@@ -1471,23 +1590,37 @@ async function checkLiveMatchTrigger(env) {
     "esp.1",
     "esp.copa_del_rey",
     "ita.1",
+    "ita.coppa_italia",
     "ger.1",
+    "ger.dfb_pokal",
     "fra.1",
+    "fra.coupe_de_france",
     "uefa.champions",
     "uefa.europa",
     "uefa.europa.conf",
+    "uefa.super_cup",
+    "afc.champions",
+    "ksa.1",
+    "ksa.kings.cup",
+    "conmebol.libertadores",
+    "conmebol.sudamericana",
+    "concacaf.champions",
+    "caf.champions",
+    "caf.nations",
     "ned.1",
     "por.1",
     "tur.1",
     "sco.1",
     "bel.1",
-    "ksa.1",
     "usa.1",
     "mex.1",
     "bra.1",
     "arg.1",
+    "jpn.1",
+    "aus.1",
     "fifa.world",
-    "caf.nations",
+    "fifa.cwc",
+    "all",
   ];
 
   const sigParts = [];
@@ -1503,6 +1636,8 @@ async function checkLiveMatchTrigger(env) {
         for (const ev of data.events || []) {
           const st = (ev.status && ev.status.type) || {};
           if (st.state !== "in" && st.state !== "post") continue;
+          const stDesc = String(st.description || st.shortDetail || "").toLowerCase();
+          if (stDesc.includes("cancel") || stDesc.includes("postpon")) continue;
           const comp = (ev.competitions && ev.competitions[0]) || {};
           const comps = comp.competitors || [];
           const h = comps.find((c) => c.homeAway === "home") || comps[0] || {};
