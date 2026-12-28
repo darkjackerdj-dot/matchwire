@@ -464,6 +464,7 @@ SOURCE_BONUS = {
     "BBC Sport": 2,
     "Sky Sports Football": 2,
     "ESPN": 2,
+    "ESPN Global": 2,
     "The Guardian": 1,
     "Evening Standard Football": 2,
     "Football Italia": 2,

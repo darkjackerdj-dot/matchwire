@@ -5,6 +5,10 @@ const SOURCES = [
   },
   {
     name: "ESPN",
+    url: "https://www.espn.in/espn/rss/soccer/news",
+  },
+  {
+    name: "ESPN Global",
     url: "https://www.espn.com/espn/rss/soccer/news",
   },
   {
@@ -575,8 +579,10 @@ async function fetchFeed(source) {
     const timer = setTimeout(() => ctrl.abort(), 6500);
     const response = await fetch(source.url, {
       signal: ctrl.signal,
+      cf: { cacheTtl: 0, cacheEverything: false },
       headers: {
-        "User-Agent": "Matchwire/1.0 Football News Bot",
+        "User-Agent": "Mozilla/5.0 (compatible; Matchwire/1.0; +https://matchwire.darkjackerdj.workers.dev)",
+        "Cache-Control": "no-cache",
       },
     });
     clearTimeout(timer);
@@ -654,6 +660,7 @@ const SOURCE_PRIORITY = {
   "BBC Sport": 10,
   "Sky Sports Football": 9,
   "ESPN": 9,
+  "ESPN Global": 9,
   "The Guardian": 8,
   "Evening Standard Football": 8,
   "Football Italia": 8,
@@ -1854,7 +1861,7 @@ Use /stop to stop updates.`,
       const now = Date.now();
       const lastNewsRaw = await env.MATCHWIRE_KV.get("last_news_check_at");
       const lastNewsTs = lastNewsRaw ? Number(lastNewsRaw) : 0;
-      if (!Number.isFinite(lastNewsTs) || now - lastNewsTs >= 8 * 60 * 1000) {
+      if (!Number.isFinite(lastNewsTs) || now - lastNewsTs >= 2 * 60 * 1000) {
         await env.MATCHWIRE_KV.put("last_news_check_at", String(now));
         await processNews(env);
       }
