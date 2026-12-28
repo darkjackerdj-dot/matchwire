@@ -45,7 +45,7 @@ TARGET_LANGS = (
     "ar", "es", "pt", "fr", "de", "it",
     "nl", "ja", "ko", "id", "ru", "tr",
 )
-CAPTION_LANGS = ("en", "ml", "ta", "hi")
+CAPTION_LANGS = ("en",)
 ALL_LANGS = ("en",) + TARGET_LANGS
 
 _TRANSLATE_CACHE: dict[tuple[str, str], str] = {}
