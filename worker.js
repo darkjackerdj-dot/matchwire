@@ -349,7 +349,8 @@ const NON_FOOTBALL_SPORTS = [
   "darts",
   "ufc",
   "mma",
-  "boxing",
+  "boxing match",
+  "boxing bout",
   "heavyweight",
 ];
 
@@ -465,6 +466,9 @@ function isGoodNews(title, link = "", summary = "") {
 
   // Reject cricket / rugby / tennis / racing / non-football articles
   if (NON_FOOTBALL_SPORTS.some((w) => hasPhrase(fullText, w))) {
+    return false;
+  }
+  if (/\bboxing\b(?!\s+day\b)/i.test(fullText)) {
     return false;
   }
   if (/\bsa\b/i.test(title) && /\b(?:england|australia|india|grandstand|edge over|series|overs|test)\b/.test(fullText)) {
@@ -677,9 +681,10 @@ const JS_DUP_STOP = new Set([
 
 function extractJsEventSig(article) {
   const title = String(article.title || "");
-  const combined = normalize(`${title} ${article.summary || ""}`);
+  const combined = normalize(`${title} ${String(article.summary || "").slice(0, 160)}`);
   const entities = new Set();
   for (const rawEnt of RAF_TALKS_ENTITIES) {
+    if (rawEnt === "fabrizio romano" || rawEnt === "here we go") continue;
     if (hasPhrase(combined, rawEnt)) {
       entities.add(JS_ENTITY_ALIASES[rawEnt] || rawEnt);
     }

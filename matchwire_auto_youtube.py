@@ -254,7 +254,9 @@ def upload_to_youtube(story: dict) -> str:
         raise FileNotFoundError(f"Video not found: {VIDEO}")
 
     creds = _load_youtube_credentials()
-    http = AuthorizedHttp(creds, http=httplib2.Http(timeout=120))
+    raw_http = httplib2.Http(timeout=120)
+    raw_http.redirect_codes = raw_http.redirect_codes - {308}
+    http = AuthorizedHttp(creds, http=raw_http)
     youtube = build("youtube", "v3", http=http, cache_discovery=False)
 
     youtube_title, description, tags, localizations = _build_youtube_metadata(story)

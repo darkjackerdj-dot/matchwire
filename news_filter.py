@@ -251,7 +251,8 @@ NON_FOOTBALL_SPORTS = (
     "darts",
     "ufc",
     "mma",
-    "boxing",
+    "boxing match",
+    "boxing bout",
     "heavyweight",
 )
 
@@ -596,6 +597,9 @@ def evaluate_main_football_news(
         if _contains_phrase(text, phrase):
             return False, 0, f"Non-football sport filtered ({phrase})"
 
+    if re.search(r"\bboxing\b(?!\s+day\b)", text):
+        return False, 0, "Non-football sport filtered (boxing)"
+
     # Block cricket "England ... vs SA" / Proteas / Black Caps cross-feed articles
     if re.search(r"\bsa\b", title) and any(w in text for w in ("england", "australia", "india", "grandstand", "edge over", "series", "overs", "test")):
         return False, 0, "Cricket / non-football SA series filtered"
@@ -759,7 +763,11 @@ def classify_story(title: str, summary: str = "") -> dict:
     }
 
 
-DEDUP_ENTITIES = MAJOR_CLUBS + NATIONAL_TEAMS + MAJOR_FIGURES + (
+NON_DEDUP_ENTITIES = {"fabrizio romano", "here we go"}
+
+DEDUP_ENTITIES = MAJOR_CLUBS + NATIONAL_TEAMS + tuple(
+    f for f in MAJOR_FIGURES if f not in NON_DEDUP_ENTITIES
+) + (
     "leeds", "wolves", "fulham", "bournemouth", "brentford", "crystal palace",
     "sunderland", "ipswich", "burnley", "southampton", "leicester", "monaco",
     "lyon", "marseille", "lille", "sevilla", "valencia", "villarreal", "real sociedad",
@@ -820,13 +828,13 @@ def _canonical_entity(ent: str) -> str:
 
 
 def extract_story_entities(title: str, summary: str = "") -> list[str]:
-    lower = clean_text(f"{title} {summary}").lower()
+    lead_summary = clean_text(summary)[:160]
+    lower = clean_text(f"{title} {lead_summary}").lower()
     found = [_canonical_entity(ent) for ent in DEDUP_ENTITIES if _contains_phrase(lower, ent)]
-    # Also map common club nicknames explicitly only when checking dedup
     for alias, canon in ENTITY_ALIASES.items():
         if _contains_phrase(lower, alias) and canon not in found:
             found.append(canon)
-    return list(dict.fromkeys(found))
+    return [e for e in dict.fromkeys(found) if e not in NON_DEDUP_ENTITIES]
 
 
 def extract_topic_buckets(text: str) -> list[str]:
