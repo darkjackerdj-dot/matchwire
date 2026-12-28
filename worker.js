@@ -16,8 +16,24 @@ const SOURCES = [
     url: "https://www.theguardian.com/football/rss",
   },
   {
-    name: "90min",
-    url: "https://www.90min.com/posts.rss",
+    name: "TEAMtalk",
+    url: "https://www.teamtalk.com/feed",
+  },
+  {
+    name: "GiveMeSport Football",
+    url: "https://www.givemesport.com/feed/football/",
+  },
+  {
+    name: "Evening Standard Football",
+    url: "https://www.standard.co.uk/sport/football/rss",
+  },
+  {
+    name: "CaughtOffside",
+    url: "https://www.caughtoffside.com/feed/",
+  },
+  {
+    name: "Metro Football",
+    url: "https://metro.co.uk/sport/football/feed/",
   },
   {
     name: "Football Italia",
@@ -555,11 +571,15 @@ function extractImage(item) {
 
 async function fetchFeed(source) {
   try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6500);
     const response = await fetch(source.url, {
+      signal: ctrl.signal,
       headers: {
         "User-Agent": "Matchwire/1.0 Football News Bot",
       },
     });
+    clearTimeout(timer);
 
     if (!response.ok) {
       console.log(`${source.name}: HTTP ${response.status}`);
@@ -620,19 +640,14 @@ async function fetchFeed(source) {
 }
 
 async function collectNews() {
-  const results = [];
-
-  for (const source of SOURCES) {
-    const articles = await fetchFeed(source);
-
-    console.log(
-      `${source.name}: ${articles.length} usable articles`
-    );
-
-    results.push(...articles);
-  }
-
-  return results;
+  const batches = await Promise.all(
+    SOURCES.map(async (source) => {
+      const articles = await fetchFeed(source);
+      console.log(`${source.name}: ${articles.length} usable articles`);
+      return articles;
+    })
+  );
+  return batches.flat();
 }
 
 const SOURCE_PRIORITY = {
@@ -640,9 +655,13 @@ const SOURCE_PRIORITY = {
   "Sky Sports Football": 9,
   "ESPN": 9,
   "The Guardian": 8,
+  "Evening Standard Football": 8,
   "Football Italia": 8,
   "Football Espana": 8,
-  "90min": 7,
+  "TEAMtalk": 7,
+  "GiveMeSport Football": 7,
+  "CaughtOffside": 7,
+  "Metro Football": 7,
   "Bulinews": 7,
   "TalkSport Football": 6,
   "Football365": 6,
