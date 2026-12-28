@@ -21,16 +21,31 @@ from googleapiclient.http import MediaFileUpload
 LANG_META = {
     "en": {"name": "English", "native": "English", "voice": "en-US-AndrewNeural"},
     "ml": {"name": "Malayalam", "native": "മലയാളം", "voice": "ml-IN-MidhunNeural"},
+    "ta": {"name": "Tamil", "native": "தமிழ்", "voice": "ta-IN-ValluvarNeural"},
     "hi": {"name": "Hindi", "native": "हिन्दी", "voice": "hi-IN-MadhurNeural"},
+    "te": {"name": "Telugu", "native": "తెలుగు", "voice": "te-IN-MohanNeural"},
+    "kn": {"name": "Kannada", "native": "ಕನ್ನಡ", "voice": "kn-IN-GaganNeural"},
+    "bn": {"name": "Bengali", "native": "বাংলা", "voice": "bn-IN-BashkarNeural"},
     "ar": {"name": "Arabic", "native": "العربية", "voice": "ar-SA-HamedNeural"},
     "es": {"name": "Spanish", "native": "Español", "voice": "es-ES-AlvaroNeural"},
     "pt": {"name": "Portuguese", "native": "Português", "voice": "pt-BR-AntonioNeural"},
     "fr": {"name": "French", "native": "Français", "voice": "fr-FR-YvesNeural"},
     "de": {"name": "German", "native": "Deutsch", "voice": "de-DE-ChristophNeural"},
     "it": {"name": "Italian", "native": "Italiano", "voice": "it-IT-DiegoNeural"},
+    "nl": {"name": "Dutch", "native": "Nederlands", "voice": "nl-NL-MaartenNeural"},
+    "ja": {"name": "Japanese", "native": "日本語", "voice": "ja-JP-KeitaNeural"},
+    "ko": {"name": "Korean", "native": "한국어", "voice": "ko-KR-InJoonNeural"},
+    "id": {"name": "Indonesian", "native": "Bahasa Indonesia", "voice": "id-ID-ArdiNeural"},
+    "ru": {"name": "Russian", "native": "Русский", "voice": "ru-RU-DmitryNeural"},
+    "tr": {"name": "Turkish", "native": "Türkçe", "voice": "tr-TR-AhmetNeural"},
 }
 
-TARGET_LANGS = ("ml", "hi", "ar", "es", "pt", "fr", "de", "it")
+TARGET_LANGS = (
+    "ml", "ta", "hi", "te", "kn", "bn",
+    "ar", "es", "pt", "fr", "de", "it",
+    "nl", "ja", "ko", "id", "ru", "tr",
+)
+CAPTION_LANGS = ("en", "ml", "ta", "hi")
 ALL_LANGS = ("en",) + TARGET_LANGS
 
 _TRANSLATE_CACHE: dict[tuple[str, str], str] = {}
@@ -177,7 +192,7 @@ def build_srt_content(beats_timings: list[dict], lang: str) -> str:
 
 
 def upload_multilang_captions(youtube, video_id: str, beats_file: Path, log_fn=print) -> int:
-    """Upload synced CC subtitle tracks in all 9 languages when token has youtube.force-ssl scope."""
+    """Upload synced CC subtitle tracks (EN base for auto-dubbing/auto-translate + ML/TA/HI) when youtube.force-ssl is granted."""
     if not beats_file.exists():
         return 0
     try:
@@ -189,7 +204,7 @@ def upload_multilang_captions(youtube, video_id: str, beats_file: Path, log_fn=p
 
     uploaded = 0
     with tempfile.TemporaryDirectory() as tmpdir:
-        for lang in ALL_LANGS:
+        for lang in CAPTION_LANGS:
             srt_text = build_srt_content(beats_timings, lang)
             if not srt_text:
                 continue
