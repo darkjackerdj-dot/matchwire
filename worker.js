@@ -854,6 +854,13 @@ const STORY_BOILERPLATE = [
   "sky sports app",
   "download the",
   "terms of use",
+  "document.getelementby",
+  "setattribute",
+  "comment *",
+  "your email address will not",
+  "save my name",
+  "required fields are marked",
+  "leave a reply",
 ];
 
 function isCleanStorySentence(text, title) {
@@ -862,6 +869,7 @@ function isCleanStorySentence(text, title) {
   const low = s.toLowerCase();
   if (STORY_BOILERPLATE.some((p) => low.includes(p))) return false;
   if (low.includes("http://") || low.includes("https://")) return false;
+  if (/[{};]|\bdocument\.|=>/.test(s)) return false;
   if (title && low === String(title).trim().toLowerCase()) return false;
   if (!/[a-zA-Z]{4,}/.test(s)) return false;
   return true;
@@ -924,6 +932,10 @@ async function fetchArticleStoryDetails(article) {
     }
 
     const htmlText = await resp.text();
+    const safeHtml = htmlText
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+      .replace(/<form\b[^>]*>[\s\S]*?<\/form>/gi, " ");
     const collected = [];
     const seenLow = new Set();
 
@@ -939,7 +951,7 @@ async function fetchArticleStoryDetails(article) {
     };
 
     // 1. Extract <p> body paragraphs from the article
-    const pMatches = htmlText.match(/<p\b[^>]*>[\s\S]*?<\/p>/gi) || [];
+    const pMatches = safeHtml.match(/<p\b[^>]*>[\s\S]*?<\/p>/gi) || [];
     for (const pTag of pMatches.slice(0, 28)) {
       pushCandidate(pTag);
       if (collected.length >= 6) break;

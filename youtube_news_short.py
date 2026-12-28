@@ -110,6 +110,14 @@ BOILERPLATE_PATTERNS = (
     "comments can not be loaded",
     "last updated",
     "published",
+    "document.getelementby",
+    "setattribute",
+    "comment *",
+    "your email address will not",
+    "save my name",
+    "required fields are marked",
+    "leave a reply",
+    "ak_js",
 )
 
 HIGHLIGHT_ENTITIES = {w.lower() for w in (MAJOR_CLUBS + MAJOR_FIGURES)}
@@ -157,7 +165,7 @@ class _ArticleHTMLParser(HTMLParser):
                 self.images.append(html.unescape(src))
             return
 
-        if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption"):
+        if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption", "form", "textarea", "button", "select", "label"):
             if tag == "script" and "ld+json" in attr_map.get("type", "").lower():
                 self._in_ld = True
                 self._buf = []
@@ -171,7 +179,7 @@ class _ArticleHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
-        if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption"):
+        if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption", "form", "textarea", "button", "select", "label"):
             if tag == "script" and self._in_ld:
                 raw = "".join(self._buf).strip()
                 if raw:
@@ -190,7 +198,7 @@ class _ArticleHTMLParser(HTMLParser):
             self._buf = []
 
     def handle_data(self, data):
-        if self._in_p or self._in_ld:
+        if (self._in_p and self._in_skip == 0) or self._in_ld:
             self._buf.append(data)
 
 
@@ -201,6 +209,8 @@ def _is_valid_paragraph(text: str, title: str) -> bool:
         return False
     lower = text.lower()
     if any(pat in lower for pat in BOILERPLATE_PATTERNS) or any(nav in lower for nav in ("live scores", "top scorers", "mail us", "premier league table")):
+        return False
+    if "{" in text or ");" in text or "=>" in text or "document." in lower:
         return False
     if lower.strip(" .:-") == title.lower().strip(" .:-"):
         return False
