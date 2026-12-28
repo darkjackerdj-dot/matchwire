@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -1067,18 +1068,106 @@ def render_match_telegram_card(match: dict, out_path: Path = Path("matchwire_tg_
     return out_path
 
 
-def send_telegram_photo(card_path: Path, caption: str, bot_token: str, chat_id: str = "@matchwirenews") -> bool:
-    """Send a PNG graphic card + HTML caption to a Telegram channel/chat."""
-    if not bot_token or not card_path.exists():
-        return False
+def _prepare_telegram_photo_payload(card_path: Path) -> tuple[bytes, str, str]:
+    """Compress heavy PNG cards into crisp JPEG in-memory so Telegram uploads finish in <1s without timeouts."""
+    raw = card_path.read_bytes()
+    if card_path.suffix.lower() in (".jpg", ".jpeg") or len(raw) <= 450 * 1024:
+        ctype = "image/jpeg" if card_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+        return raw, card_path.name, ctype
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="JPEG", quality=92, optimize=True)
+            return buf.getvalue(), card_path.with_suffix(".jpg").name, "image/jpeg"
+    except Exception:
+        return raw, card_path.name, "image/png"
+
+
+def _send_telegram_text_fallback(caption: str, bot_token: str, chat_id: str) -> bool:
+    payload = json.dumps({
+        "chat_id": str(chat_id),
+        "text": caption,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            return bool(res.get("ok"))
+        except Exception as exc:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            print(f"⚠️ Telegram text fallback failed ({chat_id}): {exc}")
+    return False
+
+
+def send_telegram_photo(
+    card_path: Path,
+    caption: str,
+    bot_token: str,
+    chat_id: str = "@matchwirenews",
+    return_file_id: bool = False,
+    photo_file_id: str | None = None,
+    allow_text_fallback: bool = True,
+):
+    """Send a compressed graphic card + HTML caption to Telegram with retries, optional file_id reuse & text fallback."""
+    if not bot_token:
+        return (False, None) if return_file_id else False
+
+    if photo_file_id:
+        payload = json.dumps({
+            "chat_id": str(chat_id),
+            "photo": photo_file_id,
+            "caption": caption[:1020],
+            "parse_mode": "HTML",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                if res.get("ok"):
+                    return (True, photo_file_id) if return_file_id else True
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    return (False, None) if return_file_id else False
+                if exc.code == 429 and attempt < 2:
+                    time.sleep(3)
+                    continue
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+            except Exception:
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+        ok_fb = _send_telegram_text_fallback(caption, bot_token, str(chat_id)) if allow_text_fallback else False
+        return (ok_fb, None) if return_file_id else ok_fb
+
+    if not card_path.exists():
+        ok_fb = _send_telegram_text_fallback(caption, bot_token, str(chat_id)) if allow_text_fallback else False
+        return (ok_fb, None) if return_file_id else ok_fb
 
     boundary = "----MatchwireBoundary7MA4YWxkTrZu0gW"
-    photo_bytes = card_path.read_bytes()
+    photo_bytes, fname, ctype = _prepare_telegram_photo_payload(card_path)
     parts = [
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode(),
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n".encode(),
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:1020]}\r\n".encode(),
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"card.png\"\r\nContent-Type: image/png\r\n\r\n".encode() + photo_bytes + b"\r\n",
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n".encode() + photo_bytes + b"\r\n",
         f"--{boundary}--\r\n".encode(),
     ]
     body = b"".join(parts)
@@ -1089,23 +1178,46 @@ def send_telegram_photo(card_path: Path, caption: str, bot_token: str, chat_id: 
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    for attempt in range(2):
+    for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            with urllib.request.urlopen(req, timeout=45) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
-            return bool(res.get("ok"))
+            if res.get("ok"):
+                photos = (res.get("result") or {}).get("photo") or []
+                fid = photos[-1].get("file_id") if photos else None
+                return (True, fid) if return_file_id else True
+            return (False, None) if return_file_id else False
         except urllib.error.HTTPError as exc:
             if exc.code == 403:
-                return False
-            print(f"⚠️ Telegram photo send failed: {exc}")
-            return False
-        except Exception as exc:
-            if attempt == 0:
-                time.sleep(1.5)
+                return (False, None) if return_file_id else False
+            if exc.code == 429 and attempt < 2:
+                time.sleep(3)
                 continue
-            print(f"⚠️ Telegram photo send failed: {exc}")
-            return False
-    return False
+            print(f"⚠️ Telegram photo send failed ({chat_id}): {exc}")
+            if attempt == 2:
+                break
+            time.sleep(1.5 * (attempt + 1))
+        except Exception as exc:
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            print(f"⚠️ Telegram photo send failed ({chat_id}): {exc}")
+    ok_fb = _send_telegram_text_fallback(caption, bot_token, str(chat_id)) if allow_text_fallback else False
+    return (ok_fb, None) if return_file_id else ok_fb
+
+
+def send_telegram_photo_broadcast(
+    card_path: Path,
+    caption: str,
+    bot_token: str,
+    channel_id: str,
+    subscriber_ids: list | tuple,
+) -> bool:
+    """Send card to channel first, capture Telegram file_id, and deliver cleanly to subscribers without re-uploading."""
+    ok_ch, file_id = send_telegram_photo(card_path, caption, bot_token, channel_id, return_file_id=True)
+    for sub_id in subscriber_ids:
+        send_telegram_photo(card_path, caption, bot_token, str(sub_id), photo_file_id=file_id)
+    return bool(ok_ch)
 
 
 def send_match_to_telegram(match: dict, card_path: Path, bot_token: str, chat_id: str = "@matchwirenews", youtube_url: str | None = None) -> bool:

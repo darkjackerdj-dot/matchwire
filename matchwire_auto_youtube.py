@@ -50,6 +50,7 @@ from match_stats import (
     send_match_to_telegram,
     send_table_to_telegram,
     send_telegram_photo,
+    send_telegram_photo_broadcast,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -762,10 +763,13 @@ def send_news_to_telegram(story: dict, youtube_url: str | None = None, chat_id: 
     lines.append("📲 @matchwirenews")
 
     caption = "\n".join(lines)
-    ok_ch = send_telegram_photo(TG_NEWS_CARD_FILE, caption, bot_token, chat_id)
-    for sub_id in fetch_bot_subscribers():
-        send_telegram_photo(TG_NEWS_CARD_FILE, caption, bot_token, str(sub_id))
-    return ok_ch
+    return send_telegram_photo_broadcast(
+        TG_NEWS_CARD_FILE,
+        caption,
+        bot_token,
+        chat_id,
+        fetch_bot_subscribers(),
+    )
 
 
 def main() -> None:
