@@ -76,4 +76,4 @@ jobs:
 
       - name: Clean up sensitive runtime files
         if: always()
-        run: rm -f youtube_token.json .youtube_queue_token matchwire_queue_story.json matchwire_match.json matchwire_table.json
+        run: rm -f youtube_token.json .youtube_queue_token matchwire_queue_story.json matchwire_match.json matchwire_table.json matchwire_beats.json

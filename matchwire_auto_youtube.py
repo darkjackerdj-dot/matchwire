@@ -22,13 +22,20 @@ from googleapiclient.http import MediaFileUpload
 from news_filter import (
     classify_story,
     evaluate_main_football_news,
+    extract_proper_nouns,
     extract_story_entities,
     extract_story_tokens,
+    extract_topic_buckets,
     is_similar_event,
     load_seen_events,
     normalize_title,
     parse_published_dt,
     save_seen_events,
+)
+from youtube_i18n import (
+    build_multilang_localizations,
+    clip_yt_title,
+    upload_multilang_captions,
 )
 from match_stats import (
     fetch_completed_matchday_tables,
@@ -189,7 +196,7 @@ def _load_youtube_credentials() -> Credentials:
     return creds
 
 
-def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str]]:
+def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str], dict[str, dict[str, str]]]:
     title = story["title"].strip()
     source = story["source"].strip()
     link = story["link"].strip()
@@ -208,16 +215,11 @@ def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str]]:
     hashtags = latest_meta.get("hashtags") or cls["hashtags"]
     tags = latest_meta.get("tags") or cls["tags"]
 
-    # Smart YouTube Shorts title <= 100 chars on word boundary
     suffix = " | Football News #Shorts"
     if len(title) + len(suffix) <= 100:
         youtube_title = f"{title}{suffix}"
-    elif len(title) + len(" #Shorts") <= 100:
-        youtube_title = f"{title} #Shorts"
-    elif len(title) <= 100:
-        youtube_title = title
     else:
-        youtube_title = title[:97].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+        youtube_title = clip_yt_title(title)
 
     highlights_block = ""
     if bullets:
@@ -225,7 +227,7 @@ def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str]]:
     elif summary:
         highlights_block = f"{summary}\n\n"
 
-    description = (
+    eng_description = (
         f"⚽ MATCHWIRE — {badge}\n\n"
         f"📰 {title}\n\n"
         f"{highlights_block}"
@@ -235,7 +237,16 @@ def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str]]:
         f"{' '.join(hashtags)}"
     )
 
-    return youtube_title, description, tags
+    bilingual_desc, localizations = build_multilang_localizations(
+        eng_title=title,
+        eng_description=eng_description,
+        summary_text=summary,
+        bullets=bullets,
+        link=link,
+        hashtags=hashtags,
+    )
+
+    return youtube_title, bilingual_desc, tags, localizations
 
 
 def upload_to_youtube(story: dict) -> str:
@@ -246,7 +257,7 @@ def upload_to_youtube(story: dict) -> str:
     http = AuthorizedHttp(creds, http=httplib2.Http(timeout=120))
     youtube = build("youtube", "v3", http=http, cache_discovery=False)
 
-    youtube_title, description, tags = _build_youtube_metadata(story)
+    youtube_title, description, tags, localizations = _build_youtube_metadata(story)
 
     log(f"🚀 Uploading to YouTube: {youtube_title}")
 
@@ -254,20 +265,27 @@ def upload_to_youtube(story: dict) -> str:
     last_err = None
     for attempt in range(1, max_attempts + 1):
         try:
-            request = youtube.videos().insert(
-                part="snippet,status",
-                body={
-                    "snippet": {
-                        "title": youtube_title,
-                        "description": description,
-                        "tags": tags,
-                        "categoryId": "17",
-                    },
-                    "status": {
-                        "privacyStatus": "public",
-                        "selfDeclaredMadeForKids": False,
-                    },
+            body_payload = {
+                "snippet": {
+                    "title": youtube_title,
+                    "description": description,
+                    "tags": tags,
+                    "categoryId": "17",
+                    "defaultLanguage": "en",
+                    "defaultAudioLanguage": "en",
                 },
+                "status": {
+                    "privacyStatus": "public",
+                    "selfDeclaredMadeForKids": False,
+                },
+            }
+            if localizations:
+                body_payload["localizations"] = localizations
+
+            part_str = "snippet,status,localizations" if localizations else "snippet,status"
+            request = youtube.videos().insert(
+                part=part_str,
+                body=body_payload,
                 media_body=MediaFileUpload(
                     str(VIDEO),
                     mimetype="video/mp4",
@@ -285,6 +303,7 @@ def upload_to_youtube(story: dict) -> str:
 
             video_id = response["id"]
             log(f"✅ YOUTUBE UPLOAD SUCCESS | ID={video_id} | https://www.youtube.com/watch?v={video_id}")
+            upload_multilang_captions(youtube, video_id, BASE_DIR / "matchwire_beats.json", log_fn=log)
             return video_id
 
         except HttpError as exc:
@@ -340,7 +359,7 @@ def _select_next_story(queue: list[dict], seen: list, seen_titles: list, seen_ev
             acknowledge_queue_story(key)
             continue
 
-        similar, matched_title = is_similar_event(title, seen_events)
+        similar, matched_title = is_similar_event(title, seen_events, summary=story.get("summary", ""))
         if similar:
             log(f"⏭️ Cross-source duplicate of '{matched_title}': {title}")
             acknowledge_queue_story(key)
@@ -900,9 +919,12 @@ def main() -> None:
             seen_events.append({
                 "key": story_key,
                 "title": story["title"],
+                "summary": (story.get("summary") or "")[:300],
                 "norm_title": norm_title,
                 "tokens": extract_story_tokens(story["title"]),
-                "entities": extract_story_entities(story["title"]),
+                "entities": extract_story_entities(story["title"], story.get("summary", "")),
+                "proper": extract_proper_nouns(story["title"]),
+                "topics": extract_topic_buckets(f"{story['title']} {story.get('summary', '')}"),
                 "ts": time.time(),
             })
             save_seen_events(EVENTS_SEEN_FILE, seen_events)

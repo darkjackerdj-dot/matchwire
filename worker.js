@@ -280,7 +280,77 @@ const RAF_TALKS_ENTITIES = [
   "conte",
   "kompany",
   "emery",
+  "konate",
+  "alvarez",
+  "havertz",
+  "garnacho",
+  "joao pedro",
+  "frank",
+  "thomas frank",
+  "kone",
+  "guehi",
+  "mainoo",
+  "hojlund",
+  "zirkzee",
+  "enzo",
+  "caicedo",
+  "jackson",
+  "gordon",
+  "eze",
+  "olise",
+  "gakpo",
+  "mac allister",
+  "szoboszlai",
+  "jota",
+  "nunez",
+  "diaz",
+  "sesko",
+  "xavi simons",
+  "leao",
+  "guler",
+  "howe",
+  "iraola",
+  "glasner",
+  "postecoglou",
   "rooney",
+];
+
+const NON_FOOTBALL_SPORTS = [
+  "cricket",
+  "wicket",
+  "wickets",
+  "innings",
+  "test match",
+  "test series",
+  "odi",
+  "t20",
+  "ashes",
+  "batting",
+  "bowling",
+  "bowler",
+  "batter",
+  "rugby",
+  "six nations",
+  "tennis",
+  "wimbledon",
+  "grand slam",
+  "atp",
+  "wta",
+  "formula 1",
+  "f1",
+  "grand prix",
+  "verstappen",
+  "nba",
+  "nfl",
+  "super bowl",
+  "nhl",
+  "golf",
+  "snooker",
+  "darts",
+  "ufc",
+  "mma",
+  "boxing",
+  "heavyweight",
 ];
 
 const TRANSFER_OR_BREAKING_SIGNALS = [
@@ -383,13 +453,21 @@ function isGoodNews(title, link = "", summary = "") {
 
   if (!text) return false;
 
-  // Reject live-blog / minute-by-minute ticker spam
+  // Reject live-blog / minute-by-minute ticker spam & non-football sport paths
   if (
     /^live\b|\blive\s*:|\bteam news live\b|\bas it happened\b|\blive updates?\b/.test(text) ||
     /(?:–|-|\|)\s*live!?$/.test(text) ||
     /\blive!$/.test(text) ||
-    /\/football\/live\/|\/live-blog\b|\/liveblog\b|\/womens\b|\/women-/.test(urlLow)
+    /\/football\/live\/|\/live-blog\b|\/liveblog\b|\/womens\b|\/women-|\/cricket\/|\/rugby|\/tennis\/|\/golf\/|\/boxing\/|\/f1\/|\/formula1\/|\/nba\/|\/nfl\/|\/snooker\/|\/darts\//.test(urlLow)
   ) {
+    return false;
+  }
+
+  // Reject cricket / rugby / tennis / racing / non-football articles
+  if (NON_FOOTBALL_SPORTS.some((w) => hasPhrase(fullText, w))) {
+    return false;
+  }
+  if (/\bsa\b/i.test(title) && /\b(?:england|australia|india|grandstand|edge over|series|overs|test)\b/.test(fullText)) {
     return false;
   }
 
@@ -553,21 +631,137 @@ async function collectNews() {
   return results;
 }
 
+const SOURCE_PRIORITY = {
+  "BBC Sport": 10,
+  "Sky Sports Football": 9,
+  "ESPN": 9,
+  "The Guardian": 8,
+  "Football Italia": 8,
+  "Football Espana": 8,
+  "90min": 7,
+  "Bulinews": 7,
+  "TalkSport Football": 6,
+  "Football365": 6,
+  "SoccerNews": 5,
+};
+
+const JS_ENTITY_ALIASES = {
+  "man utd": "manchester united",
+  "man united": "manchester united",
+  "red devils": "manchester united",
+  "man city": "manchester city",
+  spurs: "tottenham",
+  barca: "barcelona",
+  "bayern munich": "bayern",
+  "paris saint-germain": "psg",
+  gunners: "arsenal",
+  "vini jr": "vinicius",
+  "cristiano ronaldo": "ronaldo",
+  cristiano: "ronaldo",
+  "lamine yamal": "yamal",
+  "xabi alonso": "alonso",
+  "thomas frank": "frank",
+  "al-nassr": "al nassr",
+  "al-hilal": "al hilal",
+};
+
+const JS_DUP_STOP = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "after", "over", "into",
+  "amid", "says", "said", "will", "have", "has", "had", "are", "was", "were",
+  "star", "stars", "move", "deal", "latest", "report", "reports", "exclusive",
+  "reveals", "revealed", "wants", "want", "open", "preparing", "target", "targets",
+  "interest", "future", "giant", "giants", "club", "clubs", "boss", "coach",
+  "manager", "player", "striker", "winger", "defender", "transfer", "official",
+  "january", "summer", "known", "makes", "make", "ready", "football", "soccer", "news",
+]);
+
+function extractJsEventSig(article) {
+  const title = String(article.title || "");
+  const combined = normalize(`${title} ${article.summary || ""}`);
+  const entities = new Set();
+  for (const rawEnt of RAF_TALKS_ENTITIES) {
+    if (hasPhrase(combined, rawEnt)) {
+      entities.add(JS_ENTITY_ALIASES[rawEnt] || rawEnt);
+    }
+  }
+  for (const [alias, canon] of Object.entries(JS_ENTITY_ALIASES)) {
+    if (hasPhrase(combined, alias)) {
+      entities.add(canon);
+    }
+  }
+  const tokens = Array.from(
+    new Set(
+      normalize(title)
+        .replace(/[^a-z0-9 ]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length > 2 && !JS_DUP_STOP.has(w))
+        .map((w) => JS_ENTITY_ALIASES[w] || w)
+    )
+  );
+  const topics = [];
+  if (/\b(?:transfer|move|sign|signing|signed|bid|offer|target|interest|loan|release clause|exit|leave)\b/.test(combined)) topics.push("transfer");
+  if (/\b(?:var|handball|penalty|referee|offside|red card|disallowed|cameras)\b/.test(combined)) topics.push("var");
+  if (/\b(?:injury|injured|ruled out|surgery|hamstring|acl|fitness)\b/.test(combined)) topics.push("injury");
+  if (/\b(?:sack|sacked|dismissed|resign|step down|steps down|appointed)\b/.test(combined)) topics.push("manager");
+  return {
+    title,
+    norm: normalize(title).replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim(),
+    entities: Array.from(entities),
+    tokens,
+    topics,
+    ts: Date.now(),
+  };
+}
+
+function isJsSameEvent(sigA, sigB) {
+  if (!sigA.norm || !sigB.norm) return false;
+  if (sigA.norm === sigB.norm) return true;
+
+  const entA = new Set(sigA.entities || []);
+  const entB = new Set(sigB.entities || []);
+  let sharedEnt = 0;
+  for (const e of entA) if (entB.has(e)) sharedEnt++;
+  if (sharedEnt >= 2) return true;
+
+  const topA = new Set(sigA.topics || []);
+  const topB = new Set(sigB.topics || []);
+  let sharedTop = false;
+  for (const t of topA) if (topB.has(t)) { sharedTop = true; break; }
+
+  const tokA = new Set(sigA.tokens || []);
+  const tokB = new Set(sigB.tokens || []);
+  let overlap = 0;
+  for (const t of tokA) if (tokB.has(t)) overlap++;
+
+  if (sharedEnt >= 1 && ((sharedTop && overlap >= 2) || overlap >= 3 || (topA.has("var") && topB.has("var")) || (topA.has("injury") && topB.has("injury")))) {
+    return true;
+  }
+
+  const union = tokA.size + tokB.size - overlap;
+  const jaccard = union > 0 ? overlap / union : 0;
+  return jaccard >= 0.40 || (overlap >= 3 && jaccard >= 0.25);
+}
+
 function deduplicateArticles(articles) {
-  const seen = new Set();
+  const ordered = [...articles].sort((a, b) => {
+    const pDiff = (SOURCE_PRIORITY[b.source] || 0) - (SOURCE_PRIORITY[a.source] || 0);
+    if (pDiff !== 0) return pDiff;
+    const tA = a.published ? Date.parse(a.published) || 0 : 0;
+    const tB = b.published ? Date.parse(b.published) || 0 : 0;
+    return tB - tA;
+  });
+
   const unique = [];
+  const sigs = [];
 
-  for (const article of articles) {
-    const key = normalize(article.title)
-      .replace(/[^a-z0-9 ]/g, "")
-      .trim();
-
-    if (!key || seen.has(key)) {
+  for (const article of ordered) {
+    const sig = extractJsEventSig(article);
+    if (!sig.norm) continue;
+    if (sigs.some((prev) => isJsSameEvent(sig, prev))) {
       continue;
     }
-
-    seen.add(key);
-    unique.push(article);
+    sigs.push(sig);
+    unique.push({ ...article, _eventSig: sig });
   }
 
   return unique;
@@ -1038,6 +1232,22 @@ async function triggerGitHubYouTubeWorkflow(env, queueLen, addedCount) {
   }
 }
 
+async function getSeenEventSigs(env) {
+  const data = await env.MATCHWIRE_KV.get("seen_event_sigs");
+  if (!data) return [];
+  try {
+    const parsed = JSON.parse(data);
+    const cutoff = Date.now() - 48 * 3600 * 1000;
+    return Array.isArray(parsed) ? parsed.filter((e) => !e.ts || e.ts >= cutoff) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveSeenEventSigs(env, sigs) {
+  await env.MATCHWIRE_KV.put("seen_event_sigs", JSON.stringify(sigs.slice(-250)));
+}
+
 async function addToYouTubeQueue(env, articles) {
   const resetAfter = await env.MATCHWIRE_KV.get("youtube_queue_reset_after");
 
@@ -1052,13 +1262,25 @@ async function addToYouTubeQueue(env, articles) {
 
   const queue = await getYouTubeQueue(env);
   const ackedKeys = new Set(await getYouTubeAckedKeys(env));
+  const seenEventSigs = await getSeenEventSigs(env);
   const existing = new Set(queue.map((article) => article.key));
+  const queueSigs = queue.map((q) => extractJsEventSig(q));
   const queuedKeys = new Set();
   let addedCount = 0;
 
   for (const article of freshArticles) {
+    const sig = article._eventSig || extractJsEventSig(article);
+    const isDupEvent =
+      queueSigs.some((prev) => isJsSameEvent(sig, prev)) ||
+      seenEventSigs.some((prev) => isJsSameEvent(sig, prev));
+    if (existing.has(article.key)) {
+      queuedKeys.add(article.key);
+      continue;
+    }
+    if (ackedKeys.has(article.key) || isDupEvent) {
+      continue;
+    }
     queuedKeys.add(article.key);
-    if (existing.has(article.key) || ackedKeys.has(article.key)) continue;
 
     queue.push({
       key: article.key,
@@ -1072,6 +1294,7 @@ async function addToYouTubeQueue(env, articles) {
     });
 
     existing.add(article.key);
+    queueSigs.push(sig);
     addedCount++;
   }
 
@@ -1098,6 +1321,7 @@ async function processNews(env) {
 
   const seenNews = await getSeenNews(env);
   const seenSet = new Set(seenNews);
+  const seenEventSigs = await getSeenEventSigs(env);
 
   let articles = await collectNews();
 
@@ -1116,9 +1340,16 @@ async function processNews(env) {
       continue;
     }
 
+    const sig = article._eventSig || extractJsEventSig(article);
+    if (seenEventSigs.some((prev) => isJsSameEvent(sig, prev))) {
+      seenSet.add(key);
+      continue;
+    }
+
     newArticles.push({
       ...article,
       key,
+      _eventSig: sig,
     });
   }
 
@@ -1132,16 +1363,10 @@ async function processNews(env) {
     );
 
     const youtubeArticles = resetAfter
-      ? articles
+      ? newArticles
           .filter((article) =>
             isFreshYouTubeArticle(article, resetAfter)
           )
-          .map((article) => ({
-            ...article,
-            key: hashString(
-              normalize(article.title) + "|" + article.link
-            ),
-          }))
       : [];
 
     queueResult = await addToYouTubeQueue(env, youtubeArticles);
@@ -1228,10 +1453,14 @@ async function processNews(env) {
     // Mark as seen only after successful channel posting
     if (channelSent) {
       seenSet.add(article.key);
+      if (article._eventSig) {
+        seenEventSigs.push(article._eventSig);
+      }
     }
   }
 
   await saveSeenNews(env, Array.from(seenSet));
+  await saveSeenEventSigs(env, seenEventSigs);
 
   console.log("MATCHWIRE CHECK COMPLETE");
 }

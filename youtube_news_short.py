@@ -787,7 +787,7 @@ def generate_voiceover(beats: list[dict]) -> dict | None:
             asyncio.run(_run_all())
             durations = [_probe_duration(p) for p in paths]
             print(f"🎙️ Voice ready ({voice})")
-            return {"paths": paths, "durations": durations}
+            return {"paths": paths, "durations": durations, "speeches": [b["speech"] for b in beats]}
         except Exception as exc:
             last_err = exc
             print(f"⚠️ Voice {voice} failed ({exc}), trying fallback...")
@@ -1435,6 +1435,15 @@ def create_video(visuals: list[dict], huds: list[dict], accent: tuple[int, int, 
     ]
 
     subprocess.run(command, check=True)
+    if voiceover and voiceover.get("speeches"):
+        beats_meta = []
+        for i, sp in enumerate(voiceover["speeches"]):
+            if i >= len(beat_starts):
+                break
+            st = round(beat_starts[i] + (0.20 if i == 0 else 0.30), 2)
+            ed = round(min(total_dur, st + voiceover["durations"][i] + 0.15), 2)
+            beats_meta.append({"start": st, "end": ed, "speech": sp})
+        Path("matchwire_beats.json").write_text(json.dumps(beats_meta, indent=2))
     return total_dur
 
 
