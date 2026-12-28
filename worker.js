@@ -1719,10 +1719,22 @@ export default {
     }
 
     if (request.method !== "POST") {
-      return new Response(
-        "⚽ MATCHWIRE is online.",
-        { status: 200 }
-      );
+      if (url.pathname === "/privacy") {
+        return new Response(renderLegalPage("privacy"), {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (url.pathname === "/terms") {
+        return new Response(renderLegalPage("terms"), {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response(renderLegalPage("home"), {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
     }
 
     try {
@@ -1915,4 +1927,86 @@ async function checkLiveMatchTrigger(env) {
     await triggerGitHubYouTubeWorkflow(env, 1, 1);
     console.log(`Live/finished match state change triggered Actions: ${nextSig}`);
   }
+}
+
+function renderLegalPage(kind) {
+  const nav = `
+    <header style="display:flex;justify-content:space-between;align-items:center;padding:20px 32px;border-bottom:1px solid #1e293b;background:#0b111c;">
+      <a href="/" style="color:#f8fafc;text-decoration:none;font-weight:800;font-size:20px;letter-spacing:1px;">
+        <span style="color:#10b981;">●</span> MATCHWIRE
+      </a>
+      <nav style="display:flex;gap:22px;font-size:14px;">
+        <a href="/" style="color:#cbd5e1;text-decoration:none;">Home</a>
+        <a href="/privacy" style="color:#10b981;text-decoration:none;font-weight:600;">Privacy Policy</a>
+        <a href="/terms" style="color:#cbd5e1;text-decoration:none;">Terms of Service</a>
+        <a href="https://www.youtube.com/@matchwirenews-m1z" style="color:#ef4444;text-decoration:none;font-weight:600;">YouTube Channel</a>
+      </nav>
+    </header>`;
+
+  let bodyHtml = "";
+  let pageTitle = "Matchwire — Global Football News & Shorts Studio";
+
+  if (kind === "privacy") {
+    pageTitle = "Privacy Policy — Matchwire";
+    bodyHtml = `
+      <h1 style="margin-top:0;font-size:30px;">Privacy Policy</h1>
+      <p style="color:#94a3b8;">Effective Date: December 28, 2026 • Service: <b>Matchwire</b> (<code>https://matchwire.darkjackerdj.workers.dev</code>)</p>
+      <h2>1. YouTube API Services Notice</h2>
+      <p>Matchwire uses <b>YouTube API Services</b> strictly as an internal automated publishing tool operated by the owner of the YouTube channel <a href="https://www.youtube.com/@matchwirenews-m1z" style="color:#10b981;">@matchwirenews-m1z</a> to upload original football news Shorts, match recaps, full standings updates, and localized captions/metadata.</p>
+      <p>By interacting with Matchwire's YouTube content or features, users acknowledge and agree to be bound by the <a href="https://www.youtube.com/t/terms" style="color:#10b981;">YouTube Terms of Service</a> and the <a href="https://policies.google.com/privacy" style="color:#10b981;">Google Privacy Policy</a>.</p>
+      <h2>2. Data Collection &amp; Access</h2>
+      <ul>
+        <li><b>No Public User OAuth Collection:</b> Matchwire is an internal publishing pipeline. Third-party end users do not sign in with Google or grant OAuth tokens to Matchwire.</li>
+        <li><b>Authorized Owner Credentials:</b> Only the channel owner authorizes OAuth 2.0 scopes (<code>youtube.upload</code>, <code>youtube.force-ssl</code>, <code>youtube.readonly</code>) solely to publish videos, localized titles/descriptions, and captions to the owner's channel.</li>
+        <li><b>No Selling or Sharing of API Data:</b> Matchwire does not sell, rent, transfer, or share any API Data with third parties, advertisers, or data brokers.</li>
+        <li><b>Telegram Alerts:</b> Subscribers who opt in via <code>/start</code> on Telegram only have their numeric Telegram chat ID stored inside Cloudflare KV until they send <code>/stop</code>.</li>
+      </ul>
+      <h2>3. Data Retention &amp; Revocation / Deletion</h2>
+      <p>Authorized OAuth tokens are stored solely in encrypted runtime secrets for automated publishing and are never exposed publicly. You may revoke Matchwire's access to YouTube data at any time via the <a href="https://security.google.com/settings/security/permissions" style="color:#10b981;">Google Security Settings page</a>. For immediate deletion requests, contact <a href="mailto:darkjackerdj@gmail.com" style="color:#10b981;">darkjackerdj@gmail.com</a>.</p>`;
+  } else if (kind === "terms") {
+    pageTitle = "Terms of Service — Matchwire";
+    bodyHtml = `
+      <h1 style="margin-top:0;font-size:30px;">Terms of Service</h1>
+      <p style="color:#94a3b8;">Effective Date: December 28, 2026 • Service: <b>Matchwire</b></p>
+      <h2>1. Acceptance of Terms</h2>
+      <p>Matchwire publishes automated football journalism summaries, live match statistics, league standings graphics, and video Shorts to Telegram and the official <a href="https://www.youtube.com/@matchwirenews-m1z" style="color:#10b981;">Matchwire YouTube Channel</a>.</p>
+      <h2>2. YouTube Terms of Service</h2>
+      <p>Use of YouTube content and publishing workflows through Matchwire is governed by the <a href="https://www.youtube.com/t/terms" style="color:#10b981;">YouTube Terms of Service</a> and <a href="https://policies.google.com/privacy" style="color:#10b981;">Google Privacy Policy</a>.</p>
+      <h2>3. Permitted Use &amp; Attribution</h2>
+      <p>All editorial news headlines reference their original publishers with direct source attribution links. Statistics, fixtures, and league standings are informational sports reporting for football fans worldwide.</p>
+      <h2>4. Contact</h2>
+      <p>Questions or removal requests: <a href="mailto:darkjackerdj@gmail.com" style="color:#10b981;">darkjackerdj@gmail.com</a>.</p>`;
+  } else {
+    bodyHtml = `
+      <div style="display:inline-block;padding:6px 12px;border-radius:999px;background:#064e3b;color:#34d399;font-size:12px;font-weight:700;letter-spacing:1px;">ONLINE • FOOTBALL MEDIA &amp; SHORTS ENGINE</div>
+      <h1 style="font-size:38px;margin:16px 0 10px;">MATCHWIRE</h1>
+      <p style="font-size:18px;color:#cbd5e1;line-height:1.6;">Automated global football breaking news, confirmed transfer coverage, live match updates, full league points tables, and YouTube Shorts published in seconds.</p>
+      <div style="display:flex;gap:14px;flex-wrap:wrap;margin:26px 0;">
+        <a href="https://www.youtube.com/@matchwirenews-m1z" style="padding:12px 20px;border-radius:10px;background:#dc2626;color:#fff;text-decoration:none;font-weight:700;">▶ Powered by YouTube — @matchwirenews-m1z</a>
+        <a href="https://t.me/matchwirenews" style="padding:12px 20px;border-radius:10px;background:#0284c7;color:#fff;text-decoration:none;font-weight:700;">📲 Telegram @matchwirenews</a>
+      </div>
+      <div style="padding:20px;border-radius:14px;background:#0f172a;border:1px solid #1e293b;margin-top:24px;">
+        <h3 style="margin-top:0;color:#10b981;">Platform Compliance &amp; API Usage</h3>
+        <p style="margin-bottom:8px;">Matchwire operates an automated publishing workflow using <b>YouTube Data API v3</b> (<code>videos.insert</code>, <code>captions.insert</code>) exclusively for the channel owner's official YouTube channel.</p>
+        <p style="margin:0;">Read our <a href="/privacy" style="color:#10b981;font-weight:700;">Privacy Policy</a> (including Google Privacy Policy compliance and token revocation details) and <a href="/terms" style="color:#10b981;font-weight:700;">Terms of Service</a>.</p>
+      </div>`;
+  }
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${pageTitle}</title>
+</head>
+<body style="margin:0;background:#070b11;color:#f1f5f9;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;">
+  ${nav}
+  <main style="max-width:860px;margin:40px auto;padding:0 24px 60px;line-height:1.7;">
+    ${bodyHtml}
+  </main>
+  <footer style="border-top:1px solid #1e293b;padding:20px 32px;text-align:center;color:#64748b;font-size:13px;">
+    © 2026 Matchwire • <a href="/privacy" style="color:#94a3b8;">Privacy Policy</a> • <a href="/terms" style="color:#94a3b8;">Terms of Service</a> • <a href="https://policies.google.com/privacy" style="color:#94a3b8;">Google Privacy Policy</a>
+  </footer>
+</body>
+</html>`;
 }
