@@ -1320,7 +1320,7 @@ async function addToYouTubeQueue(env, articles) {
 
   if (!resetAfter) {
     console.log("YouTube queue reset timestamp missing; skipping queue additions.");
-    return { queuedKeys: new Set(), dispatched: false };
+    return { queuedKeys: new Set(), skippedKeys: new Set(), dispatched: false };
   }
 
   const freshArticles = articles.filter((article) =>
@@ -1333,6 +1333,7 @@ async function addToYouTubeQueue(env, articles) {
   const existing = new Set(queue.map((article) => article.key));
   const queueSigs = queue.map((q) => extractJsEventSig(q));
   const queuedKeys = new Set();
+  const skippedKeys = new Set();
   let addedCount = 0;
 
   for (const article of freshArticles) {
@@ -1345,6 +1346,7 @@ async function addToYouTubeQueue(env, articles) {
       continue;
     }
     if (ackedKeys.has(article.key) || isDupEvent) {
+      skippedKeys.add(article.key);
       continue;
     }
     queuedKeys.add(article.key);
@@ -1374,7 +1376,7 @@ async function addToYouTubeQueue(env, articles) {
   );
 
   const dispatched = await triggerGitHubYouTubeWorkflow(env, queue.length, addedCount);
-  return { queuedKeys, dispatched };
+  return { queuedKeys, skippedKeys, dispatched };
 }
 
 async function processNews(env) {
@@ -1428,7 +1430,7 @@ async function processNews(env) {
   console.log(`New articles: ${newArticles.length}`);
 
   // Queue ALL Telegram-eligible articles across all sources for YouTube + Status Card delivery
-  let queueResult = { queuedKeys: new Set(), dispatched: false };
+  let queueResult = { queuedKeys: new Set(), skippedKeys: new Set(), dispatched: false };
   try {
     const resetAfter = await storeGet(
       env,
@@ -1451,19 +1453,26 @@ async function processNews(env) {
     console.log(`YouTube queue error: ${error}`);
   }
 
-  const toSend = newArticles.slice(0, MAX_SEND_PER_RUN);
+  let fallbackCount = 0;
+  for (const article of newArticles) {
+    // Already uploaded or cross-source duplicate: mark seen & never post plain text
+    if (queueResult.skippedKeys?.has(article.key)) {
+      seenSet.add(article.key);
+      seenChanged = true;
+      continue;
+    }
 
-  for (const article of toSend) {
     let channelSent = false;
-    const handledByActions =
-      queueResult.dispatched && queueResult.queuedKeys.has(article.key);
+    const isQueued = queueResult.queuedKeys?.has(article.key);
+    const handledByActions = queueResult.dispatched && isQueued;
 
     if (handledByActions) {
-      // GitHub Actions posts the Status-Ready Matchwire Card + YouTube Short to CHANNEL_USERNAME
+      // GitHub Actions posts the CR7-style 3:4 Matchwire Card + YouTube Short
       channelSent = true;
       console.log(`Queued for Status Card + YouTube: ${article.title}`);
-    } else {
-      // Fallback: post rich story text + photo directly to Matchwire News channel
+    } else if (!queueResult.dispatched && isQueued && fallbackCount < MAX_SEND_PER_RUN) {
+      fallbackCount++;
+      // Fallback ONLY when GitHub dispatch itself failed
       try {
         const channelResult = await sendArticle(
           env,
@@ -1486,10 +1495,7 @@ async function processNews(env) {
           `Channel Telegram error: ${error}`
         );
       }
-    }
 
-    // Send to active bot subscribers only as fallback when Actions isn't handling it
-    if (!handledByActions) {
       for (const chatId of subscribers) {
         try {
           const result = await sendArticle(
@@ -1509,6 +1515,11 @@ async function processNews(env) {
           );
         }
       }
+    } else {
+      // Non-fresh or excess fallback item: mark seen without ugly text spam
+      seenSet.add(article.key);
+      seenChanged = true;
+      continue;
     }
 
     // Post the same news article to Discord
