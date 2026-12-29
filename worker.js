@@ -1889,14 +1889,14 @@ Use /stop to stop updates.`,
 
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
-      await checkLiveMatchTrigger(env);
-
       const now = Date.now();
       const lastNewsRaw = await storeGet(env, "last_news_check_at");
       const lastNewsTs = lastNewsRaw ? Number(lastNewsRaw) : 0;
-      if (!Number.isFinite(lastNewsTs) || now - lastNewsTs >= 2 * 60 * 1000) {
+      if (!Number.isFinite(lastNewsTs) || now - lastNewsTs >= 3 * 60 * 1000) {
         await storePut(env, "last_news_check_at", String(now));
         await processNews(env);
+      } else {
+        await checkLiveMatchTrigger(env);
       }
     })());
   },
@@ -1905,54 +1905,18 @@ Use /stop to stop updates.`,
 async function checkLiveMatchTrigger(env) {
   if (!env.GITHUB_WORKFLOW_TOKEN) return;
   const leagues = [
+    "all",
     "eng.1",
-    "eng.2",
-    "eng.fa",
-    "eng.league_cup",
     "esp.1",
-    "esp.copa_del_rey",
     "ita.1",
-    "ita.coppa_italia",
     "ger.1",
-    "ger.dfb_pokal",
     "fra.1",
-    "fra.coupe_de_france",
     "uefa.champions",
     "uefa.europa",
-    "uefa.europa.conf",
-    "uefa.super_cup",
     "afc.champions",
     "ksa.1",
-    "ksa.kings.cup",
-    "conmebol.libertadores",
-    "conmebol.sudamericana",
-    "concacaf.champions",
-    "caf.champions",
-    "caf.nations",
-    "ned.1",
-    "por.1",
-    "tur.1",
-    "sco.1",
-    "bel.1",
-    "usa.1",
-    "mex.1",
-    "bra.1",
-    "arg.1",
-    "jpn.1",
-    "aus.1",
     "fifa.world",
     "fifa.friendly",
-    "fifa.worldq.uefa",
-    "fifa.worldq.conmebol",
-    "fifa.worldq.afc",
-    "fifa.worldq.caf",
-    "fifa.worldq.concacaf",
-    "fifa.cwc",
-    "uefa.nations",
-    "concacaf.nations.league",
-    "concacaf.gold",
-    "afc.cup",
-    "all",
   ];
 
   const sigParts = [];
