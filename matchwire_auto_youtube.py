@@ -33,7 +33,6 @@ from news_filter import (
     save_seen_events,
 )
 from youtube_i18n import (
-    build_multilang_localizations,
     clip_yt_title,
     upload_multilang_captions,
 )
@@ -197,7 +196,7 @@ def _load_youtube_credentials() -> Credentials:
     return creds
 
 
-def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str], dict[str, dict[str, str]]]:
+def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str]]:
     title = story["title"].strip()
     source = story["source"].strip()
     link = story["link"].strip()
@@ -238,16 +237,7 @@ def _build_youtube_metadata(story: dict) -> tuple[str, str, list[str], dict[str,
         f"{' '.join(hashtags)}"
     )
 
-    bilingual_desc, localizations = build_multilang_localizations(
-        eng_title=title,
-        eng_description=eng_description,
-        summary_text=summary,
-        bullets=bullets,
-        link=link,
-        hashtags=hashtags,
-    )
-
-    return youtube_title, bilingual_desc, tags, localizations
+    return youtube_title, eng_description[:4900], tags
 
 
 def upload_to_youtube(story: dict) -> str:
@@ -260,7 +250,7 @@ def upload_to_youtube(story: dict) -> str:
     http = AuthorizedHttp(creds, http=raw_http)
     youtube = build("youtube", "v3", http=http, cache_discovery=False)
 
-    youtube_title, description, tags, localizations = _build_youtube_metadata(story)
+    youtube_title, description, tags = _build_youtube_metadata(story)
 
     log(f"🚀 Uploading to YouTube: {youtube_title}")
 
@@ -282,12 +272,8 @@ def upload_to_youtube(story: dict) -> str:
                     "selfDeclaredMadeForKids": False,
                 },
             }
-            if localizations:
-                body_payload["localizations"] = localizations
-
-            part_str = "snippet,status,localizations" if localizations else "snippet,status"
             request = youtube.videos().insert(
-                part=part_str,
+                part="snippet,status",
                 body=body_payload,
                 media_body=MediaFileUpload(
                     str(VIDEO),
