@@ -13,10 +13,11 @@
     }
   },
 
-  "kv_namespaces": [
+  "d1_databases": [
     {
-      "binding": "MATCHWIRE_KV",
-      "id": "3edd05c07ab84dd2aea21ce8988305ed"
+      "binding": "MATCHWIRE_DB",
+      "database_name": "matchwire-db",
+      "database_id": "e6edff24-d289-424a-9f51-7374352c53ce"
     }
   ],
 

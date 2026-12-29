@@ -1133,8 +1133,46 @@ async function sendDiscordArticle(env, article) {
   }
 }
 
+let _d1SchemaReady = false;
+
+async function ensureStoreSchema(env) {
+  if (_d1SchemaReady || !env.MATCHWIRE_DB) return;
+  await env.MATCHWIRE_DB.prepare(
+    "CREATE TABLE IF NOT EXISTS kv_store (k TEXT PRIMARY KEY, v TEXT NOT NULL)"
+  ).run();
+  _d1SchemaReady = true;
+}
+
+async function storeGet(env, key) {
+  if (env.MATCHWIRE_DB) {
+    await ensureStoreSchema(env);
+    const row = await env.MATCHWIRE_DB.prepare("SELECT v FROM kv_store WHERE k = ?").bind(key).first();
+    return row ? row.v : null;
+  }
+  if (env.MATCHWIRE_KV) {
+    return env.MATCHWIRE_KV.get(key);
+  }
+  return null;
+}
+
+async function storePut(env, key, value) {
+  const str = String(value);
+  if (env.MATCHWIRE_DB) {
+    await ensureStoreSchema(env);
+    await env.MATCHWIRE_DB.prepare(
+      "INSERT INTO kv_store (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+    )
+      .bind(key, str)
+      .run();
+    return;
+  }
+  if (env.MATCHWIRE_KV) {
+    await env.MATCHWIRE_KV.put(key, str);
+  }
+}
+
 async function getSubscribers(env) {
-  const data = await env.MATCHWIRE_KV.get("subscribers");
+  const data = await storeGet(env, "subscribers");
 
   if (!data) {
     return [];
@@ -1148,14 +1186,11 @@ async function getSubscribers(env) {
 }
 
 async function saveSubscribers(env, subscribers) {
-  await env.MATCHWIRE_KV.put(
-    "subscribers",
-    JSON.stringify(subscribers)
-  );
+  await storePut(env, "subscribers", JSON.stringify(subscribers));
 }
 
 async function getSeenNews(env) {
-  const data = await env.MATCHWIRE_KV.get("seen_news");
+  const data = await storeGet(env, "seen_news");
 
   if (!data) {
     return [];
@@ -1170,16 +1205,12 @@ async function getSeenNews(env) {
 
 async function saveSeenNews(env, seen) {
   const trimmed = seen.slice(-500);
-
-  await env.MATCHWIRE_KV.put(
-    "seen_news",
-    JSON.stringify(trimmed)
-  );
+  await storePut(env, "seen_news", JSON.stringify(trimmed));
 }
 
 
 async function getYouTubeQueue(env) {
-  const data = await env.MATCHWIRE_KV.get("youtube_queue");
+  const data = await storeGet(env, "youtube_queue");
 
   if (!data) {
     return [];
@@ -1194,11 +1225,7 @@ async function getYouTubeQueue(env) {
 
 async function saveYouTubeQueue(env, queue) {
   const trimmed = queue.slice(-500);
-
-  await env.MATCHWIRE_KV.put(
-    "youtube_queue",
-    JSON.stringify(trimmed)
-  );
+  await storePut(env, "youtube_queue", JSON.stringify(trimmed));
 }
 
 function isFreshYouTubeArticle(article, resetAfter) {
@@ -1215,7 +1242,7 @@ function isFreshYouTubeArticle(article, resetAfter) {
 }
 
 async function getYouTubeAckedKeys(env) {
-  const data = await env.MATCHWIRE_KV.get("youtube_acked_keys");
+  const data = await storeGet(env, "youtube_acked_keys");
   if (!data) return [];
   try {
     return JSON.parse(data);
@@ -1225,10 +1252,7 @@ async function getYouTubeAckedKeys(env) {
 }
 
 async function saveYouTubeAckedKeys(env, keys) {
-  await env.MATCHWIRE_KV.put(
-    "youtube_acked_keys",
-    JSON.stringify(keys.slice(-500))
-  );
+  await storePut(env, "youtube_acked_keys", JSON.stringify(keys.slice(-500)));
 }
 
 async function triggerGitHubYouTubeWorkflow(env, queueLen, addedCount) {
@@ -1237,7 +1261,7 @@ async function triggerGitHubYouTubeWorkflow(env, queueLen, addedCount) {
   }
 
   const now = Date.now();
-  const lastRaw = await env.MATCHWIRE_KV.get("last_gh_dispatch_at");
+  const lastRaw = await storeGet(env, "last_gh_dispatch_at");
   const lastTs = lastRaw ? Number(lastRaw) : 0;
   const minCooldownMs = addedCount > 0 ? 30 * 1000 : 5 * 60 * 1000;
 
@@ -1261,7 +1285,7 @@ async function triggerGitHubYouTubeWorkflow(env, queueLen, addedCount) {
     );
 
     if (resp.ok) {
-      await env.MATCHWIRE_KV.put("last_gh_dispatch_at", String(now));
+      await storePut(env, "last_gh_dispatch_at", String(now));
       console.log(`Triggered GitHub Actions workflow (${queueLen} queued, ${addedCount} new).`);
       return true;
     } else {
@@ -1276,7 +1300,7 @@ async function triggerGitHubYouTubeWorkflow(env, queueLen, addedCount) {
 }
 
 async function getSeenEventSigs(env) {
-  const data = await env.MATCHWIRE_KV.get("seen_event_sigs");
+  const data = await storeGet(env, "seen_event_sigs");
   if (!data) return [];
   try {
     const parsed = JSON.parse(data);
@@ -1288,11 +1312,11 @@ async function getSeenEventSigs(env) {
 }
 
 async function saveSeenEventSigs(env, sigs) {
-  await env.MATCHWIRE_KV.put("seen_event_sigs", JSON.stringify(sigs.slice(-250)));
+  await storePut(env, "seen_event_sigs", JSON.stringify(sigs.slice(-250)));
 }
 
 async function addToYouTubeQueue(env, articles) {
-  const resetAfter = await env.MATCHWIRE_KV.get("youtube_queue_reset_after");
+  const resetAfter = await storeGet(env, "youtube_queue_reset_after");
 
   if (!resetAfter) {
     console.log("YouTube queue reset timestamp missing; skipping queue additions.");
@@ -1341,7 +1365,9 @@ async function addToYouTubeQueue(env, articles) {
     addedCount++;
   }
 
-  await saveYouTubeQueue(env, queue);
+  if (addedCount > 0) {
+    await saveYouTubeQueue(env, queue);
+  }
 
   console.log(
     `YouTube queue: ${queue.length} stories stored; ${freshArticles.length} passed freshness filter; ${addedCount} added`
@@ -1365,6 +1391,8 @@ async function processNews(env) {
   const seenNews = await getSeenNews(env);
   const seenSet = new Set(seenNews);
   const seenEventSigs = await getSeenEventSigs(env);
+  let seenChanged = false;
+  let sigsChanged = false;
 
   let articles = await collectNews();
 
@@ -1386,6 +1414,7 @@ async function processNews(env) {
     const sig = article._eventSig || extractJsEventSig(article);
     if (seenEventSigs.some((prev) => isJsSameEvent(sig, prev))) {
       seenSet.add(key);
+      seenChanged = true;
       continue;
     }
 
@@ -1401,7 +1430,8 @@ async function processNews(env) {
   // Queue ALL Telegram-eligible articles across all sources for YouTube + Status Card delivery
   let queueResult = { queuedKeys: new Set(), dispatched: false };
   try {
-    const resetAfter = await env.MATCHWIRE_KV.get(
+    const resetAfter = await storeGet(
+      env,
       "youtube_queue_reset_after"
     );
 
@@ -1496,14 +1526,20 @@ async function processNews(env) {
     // Mark as seen only after successful channel posting
     if (channelSent) {
       seenSet.add(article.key);
+      seenChanged = true;
       if (article._eventSig) {
         seenEventSigs.push(article._eventSig);
+        sigsChanged = true;
       }
     }
   }
 
-  await saveSeenNews(env, Array.from(seenSet));
-  await saveSeenEventSigs(env, seenEventSigs);
+  if (seenChanged) {
+    await saveSeenNews(env, Array.from(seenSet));
+  }
+  if (sigsChanged) {
+    await saveSeenEventSigs(env, seenEventSigs);
+  }
 
   console.log("MATCHWIRE CHECK COMPLETE");
 }
@@ -1671,11 +1707,8 @@ export default {
           if (body.action === "clear") {
             const resetAfter = new Date().toISOString();
 
-            await env.MATCHWIRE_KV.put("youtube_queue", "[]");
-            await env.MATCHWIRE_KV.put(
-              "youtube_queue_reset_after",
-              resetAfter
-            );
+            await storePut(env, "youtube_queue", "[]");
+            await storePut(env, "youtube_queue_reset_after", resetAfter);
 
             return new Response(
               JSON.stringify({
@@ -1859,10 +1892,10 @@ Use /stop to stop updates.`,
       await checkLiveMatchTrigger(env);
 
       const now = Date.now();
-      const lastNewsRaw = await env.MATCHWIRE_KV.get("last_news_check_at");
+      const lastNewsRaw = await storeGet(env, "last_news_check_at");
       const lastNewsTs = lastNewsRaw ? Number(lastNewsRaw) : 0;
       if (!Number.isFinite(lastNewsTs) || now - lastNewsTs >= 2 * 60 * 1000) {
-        await env.MATCHWIRE_KV.put("last_news_check_at", String(now));
+        await storePut(env, "last_news_check_at", String(now));
         await processNews(env);
       }
     })());
@@ -1959,9 +1992,9 @@ async function checkLiveMatchTrigger(env) {
   if (sigParts.length === 0) return;
   sigParts.sort();
   const nextSig = sigParts.join("|");
-  const prevSig = await env.MATCHWIRE_KV.get("last_match_sig");
+  const prevSig = await storeGet(env, "last_match_sig");
   if (nextSig !== prevSig) {
-    await env.MATCHWIRE_KV.put("last_match_sig", nextSig);
+    await storePut(env, "last_match_sig", nextSig);
     await triggerGitHubYouTubeWorkflow(env, 1, 1);
     console.log(`Live/finished match state change triggered Actions: ${nextSig}`);
   }
