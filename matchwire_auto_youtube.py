@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 import httplib2
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp
@@ -567,17 +568,19 @@ def process_finished_matches(max_tg_per_run: int = 16, max_yt_per_run: int = 4) 
                 video_id = upload_to_youtube(match_story)
                 youtube_url = f"https://www.youtube.com/shorts/{video_id}"
                 yt_sent_count += 1
-            except HttpError as exc:
+            except (HttpError, RefreshError) as exc:
                 err_text = str(exc)
                 log(f"YOUTUBE MATCH UPLOAD ERROR: {exc}")
                 if not (
-                    "uploadLimitExceeded" in err_text
+                    isinstance(exc, RefreshError)
+                    or "invalid_grant" in err_text
+                    or "uploadLimitExceeded" in err_text
                     or "number of videos they may upload" in err_text
                     or "rateLimitExceeded" in err_text
                     or "Video Uploads per day" in err_text
                     or "Quota exceeded for quota metric" in err_text
                 ):
-                    raise
+                    log("⚠️ Continuing Telegram match card despite YouTube error.")
 
         sent_tg = False
         if bot_token:
@@ -856,13 +859,18 @@ def main() -> None:
 
             youtube_url = None
             quota_blocked = False
+            auth_expired = False
             try:
                 video_id = upload_to_youtube(story)
                 youtube_url = f"https://www.youtube.com/shorts/{video_id}"
-            except HttpError as exc:
+            except (HttpError, RefreshError) as exc:
                 err_text = str(exc)
                 log(f"YOUTUBE API ERROR: {exc}")
-                if (
+                if isinstance(exc, RefreshError) or "invalid_grant" in err_text:
+                    log("⚠️ YouTube OAuth token expired (`invalid_grant`); still delivering Telegram Card! Run `python youtube_oauth.py` to renew YouTube uploads.")
+                    auth_expired = True
+                    quota_blocked = True
+                elif (
                     "uploadLimitExceeded" in err_text
                     or "number of videos they may upload" in err_text
                     or "rateLimitExceeded" in err_text
@@ -872,16 +880,11 @@ def main() -> None:
                     log("⚠️ YouTube daily limit/quota hit; still posting Status Card to Telegram.")
                     quota_blocked = True
                 else:
-                    if once_mode:
-                        raise
-                    time.sleep(POLL_INTERVAL_SECONDS)
-                    continue
+                    log("⚠️ YouTube upload error; still delivering Telegram Card so news never stalls.")
+                    quota_blocked = True
             except Exception as exc:
-                log(f"❌ YouTube upload failed: {exc}")
-                if once_mode:
-                    raise
-                time.sleep(POLL_INTERVAL_SECONDS)
-                continue
+                log(f"❌ YouTube upload failed: {exc}; still delivering Telegram Card so news never stalls.")
+                quota_blocked = True
 
             try:
                 tg_ok = send_news_to_telegram(story, youtube_url=youtube_url)
