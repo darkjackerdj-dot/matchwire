@@ -19,7 +19,15 @@ from news_filter import (
     MAJOR_CLUBS,
     MAJOR_FIGURES,
 )
-from media_assets import resolve_story_assets, download_crest, espn_crest_url, fetch_player_portrait
+from media_assets import (
+    resolve_story_assets,
+    download_crest,
+    espn_crest_url,
+    fetch_player_portrait,
+    is_clean_photo_url,
+    strip_accents,
+    PERSON_INFO_MAP,
+)
 
 # ==========================================
 # MATCHWIRE — STUDIO BROADCAST v4 (STORYTELLER)
@@ -135,17 +143,18 @@ def load_font(weight: str, size: int) -> ImageFont.FreeTypeFont:
 # ==========================================
 
 class _ArticleHTMLParser(HTMLParser):
-    """Extract meta tags, JSON-LD, inline images, and all article <p> paragraphs."""
+    """Extract meta tags, JSON-LD, article body images (with alt text), and <p> paragraphs."""
 
     def __init__(self):
         super().__init__()
         self.meta: dict[str, str] = {}
         self.paragraphs: list[str] = []
-        self.images: list[str] = []
+        self.images: list[tuple[str, str, bool]] = []
         self.json_ld: list[str] = []
         self._in_p = False
         self._in_ld = False
         self._in_skip = 0
+        self._in_article = 0
         self._buf: list[str] = []
 
     def handle_starttag(self, tag, attrs):
@@ -159,10 +168,21 @@ class _ArticleHTMLParser(HTMLParser):
                 self.meta[key] = html.unescape(content)
             return
 
+        if tag in ("article", "main"):
+            self._in_article += 1
+
         if tag == "img" and self._in_skip == 0:
             src = (attr_map.get("src") or attr_map.get("data-src") or "").strip()
+            alt = clean_text(html.unescape(attr_map.get("alt") or ""))
+            try:
+                w_attr = int(attr_map.get("width") or 0)
+                h_attr = int(attr_map.get("height") or 0)
+            except Exception:
+                w_attr, h_attr = 0, 0
+            if (w_attr and w_attr < 280) or (h_attr and h_attr < 180):
+                return
             if src:
-                self.images.append(html.unescape(src))
+                self.images.append((html.unescape(src), alt, self._in_article > 0))
             return
 
         if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption", "form", "textarea", "button", "select", "label"):
@@ -179,6 +199,8 @@ class _ArticleHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
+        if tag in ("article", "main") and self._in_article > 0:
+            self._in_article -= 1
         if tag in ("nav", "header", "footer", "aside", "script", "style", "noscript", "figcaption", "form", "textarea", "button", "select", "label"):
             if tag == "script" and self._in_ld:
                 raw = "".join(self._buf).strip()
@@ -218,20 +240,21 @@ def _is_valid_paragraph(text: str, title: str) -> bool:
 
 
 def _image_dedup_key(url: str) -> str:
-    # Collapse different sizes of same BBC/Guardian/ESPN photo into one key
-    m = re.search(r"([a-f0-9-]{16,})", url.lower())
+    low = url.lower()
+    bm = re.search(r"bing\.com/th\?id=([^&]+)", low)
+    if bm:
+        return bm.group(1)
+    # Collapse different WordPress/CDN sizes of same photo (e.g. -190x125.jpg vs .jpg)
+    clean_path = low.split("?")[0]
+    clean_path = re.sub(r"-\d{2,4}x\d{2,4}(?:-[a-z0-9]+)?(?=\.(?:jpg|jpeg|png|webp)$)", "", clean_path)
+    m = re.search(r"([a-f0-9-]{16,})", clean_path)
     if m:
         return m.group(1)
-    return url.split("?")[0].rsplit("/", 1)[-1].lower()
+    return clean_path.rsplit("/", 1)[-1]
 
 
 def _is_good_image_url(url: str) -> bool:
-    low = url.lower()
-    if not low.startswith(("http://", "https://")):
-        return False
-    if any(bad in low for bad in ("logo", "icon", "avatar", "sprite", "favicon", "placeholder", "default-image", "width=140", "width=300", "/240/", "/320/", "overlay", ".svg", ".gif")):
-        return False
-    return True
+    return is_clean_photo_url(url)
 
 
 def _extract_json_ld_fields(json_blobs: list[str]) -> tuple[list[str], str | None]:
@@ -324,8 +347,8 @@ def _fetch_espn_full_article(article_url: str, title: str) -> dict:
 
 
 def fetch_article_details(article_url: str, title: str) -> dict:
-    """Fetch complete article paragraphs + up to 3 distinct high-res images."""
-    result: dict = {"images": [], "paragraphs": []}
+    """Fetch complete article paragraphs + verified meta/article images with alt labels."""
+    result: dict = {"images": [], "meta_images": [], "inline_images": [], "image_alts": {}, "paragraphs": []}
     if not article_url:
         return result
 
@@ -341,7 +364,7 @@ def fetch_article_details(article_url: str, title: str) -> dict:
 
     seen_img_keys: set[str] = set()
 
-    def _add_image(u: str):
+    def _add_image(u: str, bucket: str = "meta", alt: str = ""):
         if not u:
             return
         if u.startswith("//"):
@@ -355,6 +378,12 @@ def fetch_article_details(article_url: str, title: str) -> dict:
         if k not in seen_img_keys:
             seen_img_keys.add(k)
             result["images"].append(u)
+            if bucket == "meta":
+                result["meta_images"].append(u)
+            else:
+                result["inline_images"].append(u)
+            if alt:
+                result["image_alts"][u] = alt
 
     if raw_html:
         parser = _ArticleHTMLParser()
@@ -365,11 +394,15 @@ def fetch_article_details(article_url: str, title: str) -> dict:
 
         ld_imgs, ld_desc = _extract_json_ld_fields(parser.json_ld)
         for key in ("og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"):
-            _add_image(parser.meta.get(key, ""))
+            _add_image(parser.meta.get(key, ""), bucket="meta")
         for u in ld_imgs:
-            _add_image(u)
-        for u in parser.images:
-            _add_image(u)
+            _add_image(u, bucket="meta")
+        # Only pull inline <img> from inside <article>/<main> (avoids sidebar related-post thumbnails)
+        article_imgs = [(u, alt) for (u, alt, in_art) in parser.images if in_art]
+        if not article_imgs and not result["meta_images"]:
+            article_imgs = [(u, alt) for (u, alt, _) in parser.images]
+        for u, alt in article_imgs:
+            _add_image(u, bucket="inline", alt=alt)
             if len(result["images"]) >= 4:
                 break
 
@@ -391,8 +424,8 @@ def fetch_article_details(article_url: str, title: str) -> dict:
 
     if "espn." in article_url.lower() or not result["paragraphs"]:
         espn_info = _fetch_espn_full_article(article_url, title)
-        for u in espn_info.get("images", []):
-            _add_image(u)
+        for idx_im, u in enumerate(espn_info.get("images", [])):
+            _add_image(u, bucket="meta" if idx_im == 0 else "inline")
         if not result["paragraphs"] and espn_info.get("paragraphs"):
             result["paragraphs"] = espn_info["paragraphs"]
 
@@ -538,13 +571,19 @@ def build_story_beats(article: dict) -> dict:
 
 def _download_images(urls: list[str], referer: str, accent: tuple[int, int, int]) -> list[Path]:
     saved: list[Path] = []
-    for idx, url in enumerate(urls[:5]):
+    seen_keys: set[str] = set()
+    for idx, url in enumerate(urls[:9]):
+        k = _image_dedup_key(url)
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
         try:
-            is_wiki_or_cdn = any(h in url.lower() for h in ("wikimedia.org", "wikipedia.org", "espncdn.com"))
+            low_u = url.lower()
+            is_wiki_or_cdn = any(h in low_u for h in ("wikimedia.org", "wikipedia.org", "espncdn.com", "bing.com"))
             headers = {
                 "User-Agent": (
                     "MatchwireFootballBot/1.0 (https://github.com/darkjackerdj-dot/matchwire)"
-                    if is_wiki_or_cdn
+                    if any(h in low_u for h in ("wikimedia.org", "wikipedia.org"))
                     else BROWSER_HEADERS["User-Agent"]
                 ),
                 "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
@@ -558,12 +597,13 @@ def _download_images(urls: list[str], referer: str, accent: tuple[int, int, int]
                     continue
                 data = resp.read(10 * 1024 * 1024)
 
-            out_path = Path(f"matchwire_src_{idx}.jpg")
+            out_path = Path(f"matchwire_src_{len(saved)}.jpg")
             out_path.write_bytes(data)
             with Image.open(out_path) as im:
                 rgb = im.convert("RGB")
                 w, h = rgb.size
-                if w < 380 or h < 220:
+                ratio = w / float(max(1, h))
+                if w < 380 or h < 220 or not (0.38 <= ratio <= 2.8):
                     out_path.unlink(missing_ok=True)
                     continue
                 rgb.save(out_path, "JPEG", quality=92)
@@ -601,19 +641,34 @@ def _build_stadium_fallback(accent: tuple[int, int, int]) -> Path:
     return out_path
 
 
+def _url_text_signature(url: str, alt: str = "") -> str:
+    slug = url.split("?")[0].rsplit("/", 1)[-1]
+    return strip_accents(f"{slug} {alt}").lower().replace("-", " ").replace("_", " ")
+
+
+def _url_mentions_person(url: str, alt: str, full_name: str) -> bool:
+    sig = _url_text_signature(url, alt)
+    parts = [w for w in strip_accents(full_name).lower().split() if len(w) >= 4]
+    return any(re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", sig) for w in parts)
+
+
+def _url_mentions_unrelated_star(url: str, alt: str, story_text_norm: str) -> bool:
+    sig = _url_text_signature(url, alt)
+    for k in PERSON_INFO_MAP:
+        toks = [w for w in strip_accents(k).lower().split() if len(w) >= 5]
+        for tok in toks:
+            if re.search(rf"(?<![a-z]){re.escape(tok)}(?![a-z])", sig):
+                if not re.search(rf"(?<![a-z]){re.escape(tok)}(?![a-z])", story_text_norm):
+                    return True
+    return False
+
+
 def enrich_article(article: dict) -> dict:
     enriched = dict(article)
     title = clean_text(enriched.get("title", ""))
     link = enriched.get("link", "")
 
     details = fetch_article_details(link, title)
-    candidate_urls = list(details.get("images") or [])
-    rss_image = enriched.get("image")
-    if rss_image and "width=140" not in rss_image:
-        rss_clean = html.unescape(str(rss_image).strip())
-        if _is_good_image_url(rss_clean) and rss_clean not in candidate_urls:
-            candidate_urls.append(rss_clean)
-
     paragraphs = details.get("paragraphs") or []
     existing_summary = clean_text(enriched.get("summary", ""))
     if existing_summary and not paragraphs:
@@ -623,12 +678,78 @@ def enrich_article(article: dict) -> dict:
     classification = classify_story(title, " ".join(paragraphs[:2]) or existing_summary)
     enriched["classification"] = classification
 
-    story_assets = resolve_story_assets(title, " ".join(paragraphs[:2]) or existing_summary)
+    story_assets = resolve_story_assets(
+        title,
+        existing_summary,
+        paragraphs=paragraphs,
+    )
     enriched["_story_assets"] = story_assets
-    portrait_url = story_assets.get("portrait_url")
-    if portrait_url and portrait_url not in candidate_urls:
-        insert_at = 1 if candidate_urls else 0
-        candidate_urls.insert(insert_at, portrait_url)
+
+    people = story_assets.get("people") or []
+    person_photos = list(story_assets.get("person_photos") or [])
+    news_photos = list(story_assets.get("news_photos") or [])
+    image_alts = details.get("image_alts") or {}
+    story_text_norm = strip_accents(f"{title} {existing_summary} {' '.join(paragraphs[:3])}").lower()
+
+    clean_meta_urls: list[str] = []
+    for u in details.get("meta_images") or []:
+        if _is_good_image_url(u) and not _url_mentions_unrelated_star(u, image_alts.get(u, ""), story_text_norm):
+            clean_meta_urls.append(u)
+
+    rss_image = enriched.get("image")
+    if rss_image:
+        rss_clean = html.unescape(str(rss_image).strip())
+        if _is_good_image_url(rss_clean) and not _url_mentions_unrelated_star(rss_clean, "", story_text_norm):
+            if rss_clean not in clean_meta_urls:
+                clean_meta_urls.append(rss_clean)
+
+    clean_inline_urls: list[str] = []
+    for u in details.get("inline_images") or []:
+        if _is_good_image_url(u) and not _url_mentions_unrelated_star(u, image_alts.get(u, ""), story_text_norm):
+            if u not in clean_meta_urls:
+                clean_inline_urls.append(u)
+
+    candidate_urls: list[str] = []
+
+    def _push_unique(urls_list: list[str]):
+        seen_k = {_image_dedup_key(x) for x in candidate_urls}
+        for u in urls_list:
+            k = _image_dedup_key(u)
+            if k not in seen_k:
+                seen_k.add(k)
+                candidate_urls.append(u)
+
+    # Prioritize verified full-name player/manager photos when a person is the story focus
+    primary_person = people[0] if people else None
+    has_headline_person = bool(primary_person and (primary_person.get("in_title") or len(people) == 1))
+
+    if has_headline_person and person_photos:
+        primary_name = primary_person["full_name"]
+        matching_article_hero = [
+            u for u in clean_meta_urls
+            if _url_mentions_person(u, image_alts.get(u, ""), primary_name)
+        ]
+        if matching_article_hero:
+            # Article already provides a verified photo naming this exact player (e.g. Luka-Modric-warm-up-1.jpg)
+            _push_unique(matching_article_hero)
+            _push_unique(person_photos)
+            _push_unique(news_photos)
+            _push_unique(clean_meta_urls)
+        else:
+            # Generic / opaque / mismatching article image -> use verified full-name online photo FIRST
+            _push_unique(person_photos)
+            _push_unique(news_photos)
+            _push_unique(clean_meta_urls)
+            _push_unique(clean_inline_urls)
+    else:
+        # Club / multi-player / league story: verified news hero + news-matching online photos + extracted stars
+        _push_unique(clean_meta_urls)
+        _push_unique(news_photos)
+        _push_unique(person_photos)
+        _push_unique(clean_inline_urls)
+
+    if people:
+        print(f"🧑 Resolved full-name entities: {[p['full_name'] for p in people]}")
 
     story_plan = build_story_beats(enriched)
     enriched.update(story_plan)

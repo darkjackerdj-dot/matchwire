@@ -524,6 +524,26 @@ function hashString(text) {
   return ("00000000" + (hash >>> 0).toString(16)).slice(-8);
 }
 
+function isGoodArticleImageUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  const low = url.toLowerCase().trim();
+  if (!/^https?:\/\//.test(low)) return false;
+  if (
+    /(logo|icon|avatar|sprite|favicon|placeholder|default-image|default-hero|featuredhero-image-template|featured_hero-image-template|image-template|hero-template|cos-featured|podcast|newsletter|overlay|\.svg|\.gif|width=140|width=240|width=300|width=320|\/75x75\/|\/190x|\/245x|\/240\/|\/320\/)/.test(
+      low
+    )
+  ) {
+    return false;
+  }
+  const wpDim = low.match(/-(\d{2,4})x(\d{2,4})(?:-[a-z0-9]+)?\.(?:jpg|jpeg|png|webp)(?:\?|$)/i);
+  if (wpDim) {
+    const w = Number(wpDim[1]);
+    const h = Number(wpDim[2]);
+    if (Math.max(w, h) < 580 || Math.min(w, h) < 320) return false;
+  }
+  return true;
+}
+
 function extractImage(item) {
   let found = null;
   // RSS media:content
@@ -565,12 +585,12 @@ function extractImage(item) {
     }
   }
 
-  return found
-    ? found
-        .replace(/&amp;/g, "&")
-        .replace(/\/ace\/standard\/\d+\//i, "/ace/standard/1024/")
-        .trim()
-    : null;
+  if (!found) return null;
+  const cleaned = found
+    .replace(/&amp;/g, "&")
+    .replace(/\/ace\/standard\/\d+\//i, "/ace/standard/1024/")
+    .trim();
+  return isGoodArticleImageUrl(cleaned) ? cleaned : null;
 }
 
 async function fetchFeed(source) {
@@ -980,7 +1000,10 @@ async function fetchArticleStoryDetails(article) {
         htmlText.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
         htmlText.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
       if (ogImg && ogImg[1]) {
-        result.ogImage = ogImg[1].replace(/&amp;/g, "&").trim();
+        const ogUrl = ogImg[1].replace(/&amp;/g, "&").trim();
+        if (isGoodArticleImageUrl(ogUrl)) {
+          result.ogImage = ogUrl;
+        }
       }
     }
 
@@ -994,6 +1017,53 @@ async function fetchArticleStoryDetails(article) {
 
   article._storyDetails = result;
   return result;
+}
+
+async function resolveOnlineNewsPhoto(article) {
+  const titleText = String(article.title || "").trim();
+  if (!titleText) return null;
+
+  try {
+    // Try Bing News RSS matching the headline/player keywords
+    const words = titleText
+      .replace(/[^a-zA-ZÀ-ÿ0-9\s-]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3)
+      .slice(0, 6);
+    if (words.length >= 2) {
+      const q = encodeURIComponent(words.join(" "));
+      const resp = await fetch(`https://www.bing.com/news/search?q=${q}&format=rss`, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        },
+      });
+      if (resp.ok) {
+        const xml = await resp.text();
+        const items = xml.match(/<item>[\s\S]*?<\/item>/gi) || [];
+        const targetWords = new Set(words.map((w) => w.toLowerCase()));
+        for (const block of items.slice(0, 5)) {
+          const tm = block.match(/<title>([\s\S]*?)<\/title>/i);
+          const im = block.match(/<News:Image>([\s\S]*?)<\/News:Image>/i);
+          if (!im || !im[1]) continue;
+          const itemTitle = (tm ? tm[1] : "").toLowerCase();
+          let overlap = 0;
+          for (const tw of targetWords) {
+            if (itemTitle.includes(tw)) overlap++;
+          }
+          if (overlap >= 2) {
+            const rawImg = im[1].replace(/&amp;/g, "&").replace(/^http:\/\//i, "https://").trim();
+            if (rawImg.startsWith("https://www.bing.com/th")) {
+              return `${rawImg}&w=1200`;
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.log(`Online news photo fallback skipped: ${err}`);
+  }
+  return null;
 }
 
 async function sendArticle(env, chatId, article) {
@@ -1037,9 +1107,15 @@ async function sendArticle(env, chatId, article) {
     caption = buildCaption([]).slice(0, 995) + "...";
   }
 
-  const photoUrl = article.image || details.ogImage;
+  let photoUrl =
+    (isGoodArticleImageUrl(article.image) ? article.image : null) ||
+    (isGoodArticleImageUrl(details.ogImage) ? details.ogImage : null);
 
-  // Use the article thumbnail when available
+  if (!photoUrl) {
+    photoUrl = await resolveOnlineNewsPhoto(article);
+  }
+
+  // Use the verified photo when available
   if (photoUrl) {
     try {
       const photoResult = await telegram(env, "sendPhoto", {
