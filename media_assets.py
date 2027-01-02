@@ -297,6 +297,15 @@ _FOOTBALL_BIO_KEYWORDS = (
     "premier league", "la liga", "serie a", "bundesliga", "ligue 1",
     "champions league", "fifa", "uefa", "plays for", "currently manages",
     "is a manager", "former professional footballer",
+    "futebolista", "futbolista", "calciatore", "fußballspieler", "footballeur",
+    "goleiro", "arquero", "portiere", "guardameta", "treinador", "entrenador",
+)
+
+_STOCK_WATERMARK_HOSTS = (
+    "alamy.", "gettyimages.", "shutterstock.", "istockphoto.", "dreamstime.",
+    "123rf.", "depositphotos.", "vecteezy.", "imago-images.", "agefotostock.",
+    "mediastorehouse.", "superstock.", "lookaside.instagram.com", "fbsbx.com",
+    "tiktok.com", "pinterest.", "pinimg.",
 )
 
 _COMMONS_BAD_FILENAME_WORDS = (
@@ -325,6 +334,7 @@ _WIKI_PERSON_CACHE: dict[str, list[str]] = {}
 _COMMONS_PERSON_CACHE: dict[str, list[str]] = {}
 _ESPN_PERSON_CACHE: dict[str, dict | None] = {}
 _BING_RSS_CACHE: dict[str, list[tuple[str, str]]] = {}
+_BING_ASYNC_CACHE: dict[str, list[tuple[str, str, str]]] = {}
 
 
 def strip_accents(text: str) -> str:
@@ -363,6 +373,8 @@ def is_clean_photo_url(url: str) -> bool:
         return False
     low = url.lower().strip()
     if not low.startswith(("http://", "https://")):
+        return False
+    if any(host in low for host in _STOCK_WATERMARK_HOSTS):
         return False
     if any(bad in low for bad in _BAD_IMAGE_URL_TOKENS):
         return False
@@ -422,28 +434,34 @@ def _is_clean_commons_title(title: str) -> bool:
     return True
 
 
-def _title_matches_full_name(page_title: str, full_name: str) -> bool:
+def _title_matches_full_name(page_title: str, full_name: str, extract_text: str = "") -> bool:
     stripped = re.sub(r"\s*\([^)]*\)\s*", " ", page_title)
     title_norm = _norm_key(stripped)
     name_norm = _norm_key(full_name)
     if not title_norm or not name_norm:
         return False
     # Reject lists, team season articles, disambiguation, clubs
-    for bad in ("list of ", "season", "records and statistics", "disambiguation", " f.c.", " fc"):
+    for bad in ("list of ", "season", "records and statistics", "disambiguation", " f.c.", " fc", "academy"):
         if bad in title_norm:
             return False
     if title_norm == name_norm:
         return True
-    name_words = [w for w in name_norm.split() if len(w) > 1]
-    title_words = [w for w in title_norm.split() if len(w) > 1]
+    name_words = [w for w in name_norm.split() if len(w) > 1 and w not in {"da", "de", "do", "dos", "das", "di"}]
+    title_words = [w for w in title_norm.split() if len(w) > 1 and w not in {"da", "de", "do", "dos", "das", "di"}]
     if len(name_words) >= 2:
-        # Require first + last name words to match exactly (e.g. "Jamie Carragher" != "James Carragher")
-        return all(w in title_words for w in name_words) and abs(len(title_words) - len(name_words)) <= 1
+        # Either title contains all key words (same length +-1), OR Brazilian/mononym title (e.g. "Diógenes") + extract confirms full name
+        if all(w in title_words for w in name_words) and abs(len(title_words) - len(name_words)) <= 1:
+            return True
+        if len(title_words) == 1 and title_words[0] in name_words and extract_text:
+            ext_norm = _norm_key(extract_text)
+            if sum(1 for w in name_words if w in ext_norm.split()) >= min(2, len(name_words)):
+                return True
+        return False
     return name_words == title_words
 
 
 def search_verified_wiki_photos(full_name: str, max_photos: int = 2) -> list[str]:
-    """Search Wikipedia strictly by full name and verify football bio before returning photos."""
+    """Search Wikipedia strictly by full name across EN and top football wikis, verifying bio."""
     key = _norm_key(full_name)
     if not key:
         return []
@@ -452,35 +470,48 @@ def search_verified_wiki_photos(full_name: str, max_photos: int = 2) -> list[str
 
     results: list[str] = []
     matched_page_title: str | None = None
+    matched_lang = "en"
 
     def _add(u: str | None):
         if u and is_clean_photo_url(u) and u not in results:
             results.append(u)
 
-    queries = [f"{full_name} footballer", f"{full_name} football manager", full_name]
-    for q in queries:
+    lang_queries: list[tuple[str, str]] = [
+        ("en", f"{full_name} footballer"),
+        ("en", f"{full_name} football manager"),
+        ("en", full_name),
+        ("pt", full_name),
+        ("es", full_name),
+        ("it", full_name),
+    ]
+    for lang, q in lang_queries:
+        if lang != "en" and results:
+            break
         try:
             u = (
-                "https://en.wikipedia.org/w/api.php?action=query&generator=search"
+                f"https://{lang}.wikipedia.org/w/api.php?action=query&generator=search"
                 f"&gsrsearch={urllib.parse.quote(q)}&gsrlimit=5"
                 "&prop=pageimages|extracts&exintro=1&explaintext=1&exsentences=3"
                 "&piprop=original|thumbnail&pithumbsize=1200&format=json"
             )
-            with urllib.request.urlopen(urllib.request.Request(u, headers=HEADERS), timeout=8) as resp:
+            with urllib.request.urlopen(urllib.request.Request(u, headers=HEADERS), timeout=7) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             pages = list((data.get("query") or {}).get("pages", {}).values())
             for p in pages:
                 ptitle = p.get("title", "")
-                extract = (p.get("extract") or "").lower()
-                if not _title_matches_full_name(ptitle, full_name):
+                extract = p.get("extract") or ""
+                extract_low = extract.lower()
+                if not _title_matches_full_name(ptitle, full_name, extract_text=extract):
                     continue
-                if not any(kw in extract for kw in _FOOTBALL_BIO_KEYWORDS):
+                if not any(kw in extract_low for kw in _FOOTBALL_BIO_KEYWORDS):
                     continue
                 matched_page_title = ptitle
+                matched_lang = lang
                 src = (p.get("original") or p.get("thumbnail") or {}).get("source")
                 _add(src)
-                break
-            if matched_page_title:
+                if src:
+                    break
+            if matched_page_title and results:
                 break
         except Exception:
             continue
@@ -488,20 +519,20 @@ def search_verified_wiki_photos(full_name: str, max_photos: int = 2) -> list[str
     # Pull additional clean non-SVG action photos directly from that verified player's Wikipedia page
     if matched_page_title and len(results) < max_photos:
         try:
-            last_tok = _norm_key(full_name).split()[-1]
+            first_or_last = _norm_key(full_name).split()
             u_imgs = (
-                "https://en.wikipedia.org/w/api.php?action=query"
+                f"https://{matched_lang}.wikipedia.org/w/api.php?action=query"
                 f"&titles={urllib.parse.quote(matched_page_title)}"
                 "&generator=images&gimlimit=15&prop=imageinfo&iiprop=url|size|mime&format=json"
             )
-            with urllib.request.urlopen(urllib.request.Request(u_imgs, headers=HEADERS), timeout=8) as resp:
+            with urllib.request.urlopen(urllib.request.Request(u_imgs, headers=HEADERS), timeout=7) as resp:
                 idata = json.loads(resp.read().decode("utf-8"))
             for pg in (idata.get("query") or {}).get("pages", {}).values():
                 ftitle = pg.get("title", "")
                 if not _is_clean_commons_title(ftitle):
                     continue
                 ftitle_norm = _norm_key(ftitle)
-                if len(last_tok) >= 3 and last_tok not in ftitle_norm:
+                if not any(len(tok) >= 3 and tok in ftitle_norm for tok in (first_or_last[0], first_or_last[-1])):
                     continue
                 ii = (pg.get("imageinfo") or [{}])[0]
                 w, h = ii.get("width") or 0, ii.get("height") or 0
@@ -692,7 +723,10 @@ def search_bing_news_photos(
                 if not im:
                     continue
                 t = clean_text(html.unescape(tm.group(1))) if tm else ""
-                iu = html.unescape(im.group(1)).strip().replace("http://", "https://")
+                iu = html.unescape(im.group(1)).strip()
+                if iu.startswith("/th"):
+                    iu = "https://www.bing.com" + iu
+                iu = iu.replace("http://", "https://")
                 if not iu.startswith("https://www.bing.com/th"):
                     continue
                 iu = f"{iu}&w=1200"
@@ -721,6 +755,55 @@ def search_bing_news_photos(
     return picked
 
 
+def search_bing_async_photos(
+    query: str,
+    required_tokens: list[str] | None = None,
+    max_photos: int = 3,
+) -> list[str]:
+    """Google-Images-style online photo search via Bing Images Async with caption & host verification."""
+    qclean = clean_text(query)
+    if not qclean:
+        return []
+
+    if qclean in _BING_ASYNC_CACHE:
+        cards = _BING_ASYNC_CACHE[qclean]
+    else:
+        cards = []
+        try:
+            u = f"https://www.bing.com/images/async?q={urllib.parse.quote(qclean)}&first=1&count=12&adlt=strict"
+            req = urllib.request.Request(u, headers={"User-Agent": BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                bhtml = resp.read(750 * 1024).decode("utf-8", errors="ignore")
+            for raw_m in re.findall(r'class="iusc"[^>]*m="([^"]+)"', bhtml):
+                try:
+                    obj = json.loads(html.unescape(raw_m))
+                except Exception:
+                    continue
+                murl = (obj.get("murl") or "").strip()
+                purl = (obj.get("purl") or "").strip()
+                desc = clean_text(obj.get("desc") or "")
+                if murl:
+                    cards.append((murl, purl, desc))
+        except Exception:
+            cards = []
+        _BING_ASYNC_CACHE[qclean] = cards
+
+    req_norm = [_norm_key(t) for t in (required_tokens or []) if len(_norm_key(t)) >= 3]
+    picked: list[str] = []
+    for murl, purl, desc in cards:
+        if not is_clean_photo_url(murl):
+            continue
+        meta_norm = _norm_key(f"{desc} {purl} {murl.split('/')[-1]}")
+        meta_words = set(re.findall(r"[a-z0-9]+", meta_norm))
+        if req_norm and not all(tok in meta_words or tok in meta_norm for tok in req_norm):
+            continue
+        if murl not in picked:
+            picked.append(murl)
+        if len(picked) >= max_photos:
+            break
+    return picked
+
+
 def _detect_club(title_low: str, full_low: str) -> tuple[str | None, str | None, str | None]:
     for scope in (title_low, full_low):
         for key in sorted(TEAM_CREST_MAP.keys(), key=len, reverse=True):
@@ -732,8 +815,7 @@ def _detect_club(title_low: str, full_low: str) -> tuple[str | None, str | None,
 
 _PROPER_NAME_RE = re.compile(
     r"\b([A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]{1,20}"
-    r"(?:\s+(?:van|von|de|del|der|di|da|dos|das|el|al|bin|la|le))?"
-    r"(?:\s+[A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]{1,20}){1,2})\b"
+    r"(?:(?:\s+(?:van|von|de|del|der|di|da|dos|das|el|al|bin|la|le))?\s+[A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]{1,20}){1,2})\b"
 )
 
 
@@ -760,6 +842,24 @@ def _extract_capitalized_title_tokens(title: str) -> list[str]:
         if tnorm not in tokens:
             tokens.append(tok)
     return tokens
+
+
+def _verify_dynamic_football_person(cand: str, club_hint: str | None = None) -> tuple[str, str | None, str | None] | None:
+    """Verify a dynamically extracted multi-word name is a real footballer/manager."""
+    espn_hit = _espn_search_player(cand, required_surname=cand.split()[-1])
+    if espn_hit:
+        return espn_hit["full_name"], None, (espn_hit.get("club", "").lower() or None)
+    if search_verified_wiki_photos(cand, max_photos=1):
+        return cand, urllib.parse.quote(cand.replace(" ", "_")), None
+    # Fallback verification via football news search using full name
+    words = [w for w in _norm_key(cand).split() if len(w) >= 3 and w not in {"da", "de", "do", "dos", "das", "van", "von", "del", "di"}]
+    if len(words) >= 2:
+        q = f'"{cand}" {club_hint or "football"}'.strip()
+        if search_bing_news_photos(q, required_all_tokens=words[:2], max_photos=1) or search_bing_async_photos(
+            f'"{cand}" footballer', required_tokens=words[:2], max_photos=1
+        ):
+            return cand, None, None
+    return None
 
 
 def extract_story_people(
@@ -795,12 +895,22 @@ def extract_story_people(
 
     people: list[dict] = []
     added_norm: set[str] = set()
-    present_surnames = {_norm_key(c).split()[-1] for c, _ in raw_multi_candidates}
+    multi_word_token_sets = [
+        (_norm_key(c), set(_norm_key(c).split()))
+        for c, _ in raw_multi_candidates
+    ]
 
     def _add_person(full_name: str, wiki_slug: str | None, fb_club: str | None, in_title: bool):
         fn_norm = _norm_key(full_name)
         if not fn_norm or fn_norm in added_norm:
             return
+        # Avoid adding a shorter subset if a fuller version (e.g. "Diógenes Vinicius da Silva" vs "Diógenes Vinicius") is already added
+        fn_words = set(fn_norm.split())
+        for prev in list(added_norm):
+            prev_words = set(prev.split())
+            if fn_words.issubset(prev_words) or prev_words.issubset(fn_words):
+                if len(prev_words) >= len(fn_words):
+                    return
         added_norm.add(fn_norm)
         people.append({
             "full_name": full_name,
@@ -809,39 +919,64 @@ def extract_story_people(
             "in_title": in_title,
         })
 
-    # 2. Match headline surnames against full names extracted from article body (e.g. "Leoni" -> "Giovanni Leoni")
+    # 2A. Priority #1: Multi-word Proper Names explicitly in the TITLE (left-to-right order!)
+    # Prevents body/partial-alias matches (e.g. "vinicius" -> Vini Jr) from overriding headline subjects like "Diógenes Vinicius da Silva".
+    for cand, in_t in raw_multi_candidates:
+        if not in_t or len(people) >= 2:
+            continue
+        cnorm = _norm_key(cand)
+        if cnorm in PERSON_INFO_MAP:
+            slug, fb_club = PERSON_INFO_MAP[cnorm]
+            _add_person(_wiki_slug_to_name(slug), slug, fb_club, in_title=True)
+        else:
+            verified = _verify_dynamic_football_person(cand, club_hint=club_name)
+            if verified:
+                _add_person(verified[0], verified[1], verified[2], in_title=True)
+
+    # 2B. Expand headline surnames using full names extracted from summary/body (e.g. "Leoni" -> "Giovanni Leoni", "Obi" -> "Chido Obi")
     title_single_caps = _extract_capitalized_title_tokens(title_clean)
     for tok in title_single_caps:
+        if len(people) >= 3:
+            break
         tnorm = _norm_key(tok)
-        matched_multi = [c for c, _ in raw_multi_candidates if _norm_key(c).split()[-1] == tnorm]
+        matched_multi = [
+            c for c, _ in raw_multi_candidates
+            if tnorm in _norm_key(c).split()
+        ]
         if matched_multi:
-            best = matched_multi[0]
+            # Prefer full name ending with the surname if available
+            end_matches = [c for c in matched_multi if _norm_key(c).split()[-1] == tnorm]
+            best = end_matches[0] if end_matches else matched_multi[0]
             bnorm = _norm_key(best)
             if bnorm in PERSON_INFO_MAP:
                 slug, fb_club = PERSON_INFO_MAP[bnorm]
                 _add_person(_wiki_slug_to_name(slug), slug, fb_club, in_title=True)
             else:
-                espn_hit = _espn_search_player(best, required_surname=best.split()[-1])
-                if espn_hit:
-                    _add_person(espn_hit["full_name"], None, espn_hit.get("club", "").lower() or None, in_title=True)
-                elif search_verified_wiki_photos(best, max_photos=1):
-                    _add_person(best, urllib.parse.quote(best.replace(" ", "_")), None, in_title=True)
+                verified = _verify_dynamic_football_person(best, club_hint=club_name)
+                if verified:
+                    _add_person(verified[0], verified[1], verified[2], in_title=True)
 
-    # 3. Match known PERSON_INFO_MAP keys (multi-word first, then safe unambiguous aliases)
+    # 3. Match known PERSON_INFO_MAP keys (multi-word first; single-word blocked if part of ANY other full name in text!)
+    def _conflicts_with_other_fullname(pkey: str, canon_name: str) -> bool:
+        if " " in pkey:
+            return False
+        cnorm = _norm_key(canon_name)
+        for m_norm, m_words in multi_word_token_sets:
+            if pkey in m_words and m_norm != cnorm and cnorm not in m_norm:
+                return True
+        for p in people:
+            pnorm = _norm_key(p["full_name"])
+            if pkey in pnorm.split() and pnorm != cnorm:
+                return True
+        return False
+
     for scope_norm, is_title_scope in ((title_norm, True), (full_norm, False)):
         for pkey in sorted(PERSON_INFO_MAP.keys(), key=len, reverse=True):
             if _contains_key(scope_norm, pkey):
                 slug, fb_club = PERSON_INFO_MAP[pkey]
                 canon = _wiki_slug_to_name(slug)
-                canon_surname = _norm_key(canon).split()[-1]
-                # Skip bare surname match if a different person with that surname appeared in text
-                if " " not in pkey and canon_surname in present_surnames:
-                    other_with_same_surname = [
-                        c for c, _ in raw_multi_candidates
-                        if _norm_key(c).split()[-1] == canon_surname and _norm_key(c) != _norm_key(canon)
-                    ]
-                    if other_with_same_surname:
-                        continue
+                if _conflicts_with_other_fullname(pkey, canon):
+                    continue
                 _add_person(canon, slug, fb_club, in_title=is_title_scope)
                 if len(people) >= 3:
                     break
@@ -851,25 +986,23 @@ def extract_story_people(
     # Safe unqualified surnames only when no conflicting "<Other> <Surname>" appeared
     if len(people) < 2:
         for pkey, (slug, fb_club) in PERSON_ALIAS_ONLY_IF_UNQUALIFIED.items():
-            if _contains_key(title_norm, pkey) and pkey not in present_surnames:
-                _add_person(_wiki_slug_to_name(slug), slug, fb_club, in_title=True)
+            canon = _wiki_slug_to_name(slug)
+            if _contains_key(title_norm, pkey) and not _conflicts_with_other_fullname(pkey, canon):
+                _add_person(canon, slug, fb_club, in_title=True)
 
-    # 4. Verify dynamic multi-word candidates (from title/body) via ESPN Soccer Search + Wikipedia
+    # 4. Verify remaining dynamic multi-word candidates from body (for lists/roundups like 25 Best Young Players)
     if len(people) < 3:
         checks = 0
         for cand, in_t in raw_multi_candidates:
             cnorm = _norm_key(cand)
             if cnorm in added_norm or any(cnorm == _norm_key(p["full_name"]) for p in people):
                 continue
-            if checks >= 4 or len(people) >= 3:
+            if checks >= 3 or len(people) >= 3:
                 break
             checks += 1
-            espn_hit = _espn_search_player(cand, required_surname=cand.split()[-1])
-            if espn_hit:
-                _add_person(espn_hit["full_name"], None, espn_hit.get("club", "").lower() or None, in_title=in_t)
-                continue
-            if search_verified_wiki_photos(cand, max_photos=1):
-                _add_person(cand, urllib.parse.quote(cand.replace(" ", "_")), None, in_title=in_t)
+            verified = _verify_dynamic_football_person(cand, club_hint=club_name)
+            if verified:
+                _add_person(verified[0], verified[1], verified[2], in_title=in_t)
 
     # 5. If headline has a lone surname and still NO person matched, resolve Full Name online!
     if not people and title_single_caps:
@@ -910,6 +1043,9 @@ def fetch_player_portrait(
         for u in search_commons_photos(clean_n, max_photos=2):
             if u not in candidates:
                 candidates.append(u)
+        if not candidates:
+            key_toks = [w for w in _norm_key(clean_n).split() if len(w) >= 3 and w not in {"da", "de", "do", "dos", "das"}]
+            candidates.extend(search_bing_async_photos(f'"{clean_n}" footballer', required_tokens=key_toks[:2], max_photos=2))
 
     for url in candidates:
         try:
@@ -934,13 +1070,13 @@ def search_news_matching_online_photos(
     people: list[dict],
     club_name: str | None = None,
 ) -> dict:
-    """Fetch online photos matching players' full names or news context."""
+    """Fetch online photos matching players' full names (Wiki + Commons + Google-style Bing Images/News)."""
     person_photos: list[str] = []
     for idx, person in enumerate(people[:2]):
         full_name = person["full_name"]
         wiki_slug = person.get("wiki_slug")
         p_urls: list[str] = []
-        # 1. Verified Wikipedia page + embedded images
+        # 1. Verified Wikipedia page + embedded images (EN + PT/ES/IT)
         if wiki_slug:
             direct = _fetch_wiki_portrait_url(wiki_slug)
             if direct and is_clean_photo_url(direct):
@@ -953,13 +1089,24 @@ def search_news_matching_online_photos(
             for cu in search_commons_photos(full_name, max_photos=2):
                 if cu not in p_urls:
                     p_urls.append(cu)
-        # 3. Bing News RSS photo matching "{Full Name}" (+ club) for recent editorial shots
-        if not p_urls or idx == 0:
-            club_q = club_name or (person.get("club_key") or "football")
-            name_words = [w for w in _norm_key(full_name).split() if len(w) >= 3]
+        # 3. Free Google-Images-style search + Bing News RSS strictly verified by full name
+        club_q = club_name or (person.get("club_key") or "footballer")
+        key_words = [
+            w for w in _norm_key(full_name).split()
+            if len(w) >= 3 and w not in {"da", "de", "do", "dos", "das", "van", "von", "del", "di"}
+        ]
+        req_toks = key_words[:2] if len(key_words) >= 2 else key_words
+        if len(p_urls) < 3 or idx == 0:
+            for au in search_bing_async_photos(
+                f'"{full_name}" {club_q}'.strip(),
+                required_tokens=req_toks,
+                max_photos=3,
+            ):
+                if au not in p_urls:
+                    p_urls.append(au)
             for bu in search_bing_news_photos(
-                f"{full_name} {club_q}".strip(),
-                required_all_tokens=name_words[:2],
+                f'"{full_name}" {club_q}'.strip(),
+                required_all_tokens=req_toks,
                 max_photos=2,
             ):
                 if bu not in p_urls:
@@ -969,7 +1116,7 @@ def search_news_matching_online_photos(
             if u not in person_photos:
                 person_photos.append(u)
 
-    # General news-matching online photos (e.g. multi-player lists, club/league deals, match previews)
+    # General news-matching online photos (multi-player stories, club/league updates, fallback)
     news_photos: list[str] = []
     title_words = [w for w in _norm_key(title).split() if len(w) >= 3 and w not in NON_PERSON_SINGLE_TOKENS]
     if title_words:
@@ -981,6 +1128,14 @@ def search_news_matching_online_photos(
                 max_photos=3,
             )
         )
+        if len(news_photos) < 2:
+            news_photos.extend(
+                search_bing_async_photos(
+                    f"{q_news} football",
+                    required_tokens=title_words[:2],
+                    max_photos=2,
+                )
+            )
     if not news_photos and club_name:
         news_photos.extend(
             search_bing_news_photos(
@@ -1020,7 +1175,7 @@ def resolve_story_assets(
     news_photos = online["news_photos"]
 
     primary_portrait = (people[0].get("_photos") or [None])[0] if people else None
-    secondary_portrait = (people[1].get("_photos") or [None])[0] if len(people) >= 2 else (person_photos[1] if len(person_photos) >= 2 else None)
+    secondary_portrait = (people[1].get("_photos") or [None])[0] if len(people) >= 2 else None
 
     crest_path = None
     if club_id:

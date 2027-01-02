@@ -447,7 +447,14 @@ def _token_similarity(a: str, b: str) -> float:
 def _trim_sentence(text: str, max_chars: int = 185) -> str:
     text = clean_text(text)
     if len(text) <= max_chars:
-        return text
+        return text if text.endswith((".", "!", "?")) else text.rstrip(" ,;:-") + "."
+    head = text[:max_chars]
+    # Prefer ending cleanly at a full sentence or clause boundary instead of mid-phrase ellipsis
+    for sep in (". ", "; ", " — ", " - ", ", "):
+        pos = head.rfind(sep)
+        if pos >= int(max_chars * 0.58):
+            chunk = head[:pos].rstrip(" ,;:-")
+            return chunk + ("." if sep != ". " else ".")
     cut = text[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
     return cut + "..."
 
@@ -1039,14 +1046,21 @@ def _draw_masthead(draw: ImageDraw.ImageDraw, right_label: str, accent: tuple[in
 
 
 def prepare_beat_visuals(image_paths: list[str], num_beats: int, accent: tuple[int, int, int]) -> list[dict]:
-    """Prepare full-bleed cover visuals for Hook and Story beats so Part 1/2/3 match Hook scale seamlessly."""
+    """Prepare full-bleed cover visuals with adaptive portrait/landscape face-safe framing."""
     opened = [Image.open(p).convert("RGB") for p in image_paths]
-    crop_centers = [(0.5, 0.22), (0.5, 0.18), (0.5, 0.26), (0.5, 0.20)]
+
+    def _safe_center(im: Image.Image, idx_b: int) -> tuple[float, float]:
+        w, h = im.size
+        ratio = w / float(max(1, h))
+        if ratio <= 1.15:
+            # Portrait / square player headshot: keep headroom clear near top
+            return (0.5, 0.13 if idx_b % 2 == 0 else 0.17)
+        return (0.5, 0.18 if idx_b % 2 == 0 else 0.22)
 
     visuals = []
     for i in range(num_beats):
         src = opened[i % len(opened)]
-        c = crop_centers[i % len(crop_centers)]
+        c = _safe_center(src, i)
 
         if i == 0:
             # Beat 0 (Hook): Full-bleed edge-to-edge editorial top cover photo (1080x980)
@@ -1196,6 +1210,29 @@ def create_beat_huds(article: dict) -> list[dict]:
             text_h = len(h_lines) * h_step
             headline_y = max(920, min(1090, 1340 - text_h))
 
+            people_list = story_assets.get("people") or []
+            inset_p = story_assets.get("inset_portrait_path")
+            if inset_p and Path(inset_p).exists() and len(people_list) >= 2:
+                try:
+                    in_im = ImageOps.fit(
+                        Image.open(inset_p).convert("RGB"),
+                        (166, 166),
+                        method=Image.Resampling.LANCZOS,
+                        centering=(0.5, 0.16),
+                    ).convert("RGBA")
+                    mask = Image.new("L", (166, 166), 0)
+                    ImageDraw.Draw(mask).ellipse((0, 0, 166, 166), fill=255)
+                    ix, iy = 812, 208
+                    sdw = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+                    ImageDraw.Draw(sdw).ellipse((ix - 6, iy - 4, ix + 172, iy + 174), fill=(0, 0, 0, 155))
+                    sdw = sdw.filter(ImageFilter.GaussianBlur(8))
+                    card = Image.alpha_composite(card, sdw)
+                    card.paste(in_im, (ix, iy), mask)
+                    ImageDraw.Draw(card).ellipse((ix - 3, iy - 3, ix + 169, iy + 169), outline=(246, 248, 251, 240), width=4)
+                    dc = ImageDraw.Draw(card)
+                except Exception:
+                    pass
+
             if crest_img is not None:
                 _paste_crest_medallion(
                     card,
@@ -1211,7 +1248,8 @@ def create_beat_huds(article: dict) -> list[dict]:
             # Sleek 56x4 editorial accent rule + tracked uppercase kicker
             dc.rectangle((54, headline_y - 58, 114, headline_y - 54), fill=(*accent, 255))
             kicker_font = load_font("condensed", 23)
-            _draw_tracked_text(dc, (130, headline_y - 68), f"{badge}  •  BREAKING", kicker_font, (*accent, 255), tracking=2)
+            hook_kicker = "BREAKING FOOTBALL UPDATE" if badge.upper() == "BREAKING" else f"{badge}  •  MATCHWIRE"
+            _draw_tracked_text(dc, (130, headline_y - 68), hook_kicker, kicker_font, (*accent, 255), tracking=2)
 
             y_cur = headline_y
             for line in h_lines:
@@ -1219,15 +1257,21 @@ def create_beat_huds(article: dict) -> list[dict]:
                 dc.text((54, y_cur), line, font=h_font, fill=(246, 248, 251, 255))
                 y_cur += h_step
 
-            # Classic two-tone Lower-Third Broadcast Studio Bar (y=1410..1468)
+            # Classic two-tone Lower-Third Broadcast Studio Bar (y=1412..1468)
             bar_y0, bar_y1 = 1412, 1468
             dc.rectangle((54, bar_y0, 962, bar_y1), fill=(15, 22, 34, 240))
             dc.rectangle((54, bar_y0, 236, bar_y1), fill=(*accent, 255))
             dc.line((54, bar_y0, 962, bar_y0), fill=(255, 255, 255, 48), width=1)
             dc.line((54, bar_y1, 962, bar_y1), fill=(255, 255, 255, 32), width=1)
 
+            primary_subj = club_name or (people_list[0]["full_name"] if people_list else "")
+            right_meta = (
+                f"{primary_subj.upper()[:24]}  •  @matchwirenews"
+                if primary_subj
+                else "VERIFIED FOOTBALL DESK  •  @matchwirenews"
+            )
             dc.text((74, bar_y0 + 15), "MATCHWIRE", font=load_font("black", 22), fill=(7, 11, 17, 255))
-            dc.text((258, bar_y0 + 16), f"{badge}  |  BREAKING NEWS", font=load_font("condensed", 22), fill=(210, 220, 232, 255))
+            dc.text((258, bar_y0 + 16), right_meta, font=load_font("condensed", 22), fill=(210, 220, 232, 255))
 
             card_path = Path(f"matchwire_hud_{idx}_card.png")
             card.save(card_path)
@@ -2252,7 +2296,7 @@ def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_t
 
     # High-contrast Accent Kicker Pill
     pill_fill = (250, 204, 21, 255) if badge.upper() in ("BREAKING", "TRANSFER", "OFFICIAL", "INJURY") else (*accent, 255)
-    kick_txt = "BREAKING NEWS" if badge.upper() == "BREAKING" else f"{badge.upper()}  •  FOOTBALL NEWS"
+    kick_txt = "BREAKING NEWS  •  MATCHWIRE" if badge.upper() in ("BREAKING", "FOOTBALL NEWS") else f"{badge.upper()}  •  MATCHWIRE"
     kf = load_font("condensed", 24)
     kb = d.textbbox((0, 0), kick_txt, font=kf)
     d.rounded_rectangle((54, 658, 54 + (kb[2] - kb[0]) + 32, 700), radius=7, fill=pill_fill)
@@ -2265,26 +2309,38 @@ def render_news_telegram_card(enriched: dict, out_path: Path = Path("matchwire_t
         d.text((54, hy), line, font=h_font, fill=(246, 248, 251, 255))
         hy += h_step
 
-    # Story breakdown glass box
-    bullets = enriched.get("bullets") or []
-    summary_text = " ".join(bullets[:2]).strip() if bullets else clean_text(enriched.get("summary", ""))
-    if not summary_text or summary_text.lower() == title.lower():
-        paragraphs = enriched.get("paragraphs") or []
-        summary_text = paragraphs[0] if paragraphs else "Latest verified update from Matchwire."
-    if len(summary_text) > 290:
-        summary_text = summary_text[:287].rsplit(" ", 1)[0] + "..."
+    # Story breakdown glass box (crisp scannable highlights instead of cramped wall of text)
+    bullets = [clean_text(b) for b in (enriched.get("bullets") or []) if clean_text(b) and clean_text(b).lower() != title.lower()]
+    if not bullets:
+        fb_sum = clean_text(enriched.get("summary", ""))
+        if fb_sum and fb_sum.lower() != title.lower():
+            bullets = [fb_sum]
+        else:
+            paragraphs = enriched.get("paragraphs") or []
+            bullets = [paragraphs[0]] if paragraphs else ["Latest verified football update from Matchwire."]
+    key_points = [_trim_sentence(b, 148) for b in bullets[:2]]
 
     box_top = max(926, hy + 28)
     box_bottom = 1424
     d.rounded_rectangle((54, box_top, W - 54, box_bottom), radius=16, fill=(13, 20, 32, 245), outline=(255, 255, 255, 38), width=1)
     d.rectangle((54, box_top + 14, 59, box_bottom - 14), fill=(*accent, 255))
 
-    _draw_tracked_text(d, (84, box_top + 26), "THE STORY", load_font("condensed", 22), (*accent, 255), tracking=2)
-    s_font, s_lines, s_step = _fit_text_block(d, summary_text, "medium", (33, 30, 27, 24), W - 168, 6)
-    sy = box_top + 70
-    for sline in s_lines:
-        d.text((84, sy), sline, font=s_font, fill=(224, 232, 242, 255))
-        sy += s_step
+    _draw_tracked_text(d, (84, box_top + 26), "KEY STORY HIGHLIGHTS", load_font("condensed", 22), (*accent, 255), tracking=2)
+    sy = box_top + 72
+    max_text_w = W - 200
+    for kp_idx, kp in enumerate(key_points):
+        max_l = 3 if len(key_points) == 2 else 5
+        s_font, s_lines, s_step = _fit_text_block(d, kp, "medium", (31, 28, 25), max_text_w, max_l)
+        if sy + len(s_lines) * s_step > box_bottom - 18:
+            break
+        d.rounded_rectangle((84, sy + 9, 94, sy + 19), radius=3, fill=(*accent, 255))
+        for sline in s_lines:
+            d.text((112, sy), sline, font=s_font, fill=(228, 236, 245, 255))
+            sy += s_step
+        if kp_idx == 0 and len(key_points) > 1 and sy + 20 < box_bottom - 40:
+            sy += 12
+            d.line((84, sy, W - 84, sy), fill=(255, 255, 255, 24), width=1)
+            sy += 18
 
     # Bottom Footer
     d.text((54, 1468), "MATCHWIRE", font=load_font("black", 24), fill=(220, 228, 238, 255))
